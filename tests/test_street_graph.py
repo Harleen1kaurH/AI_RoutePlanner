@@ -303,10 +303,13 @@ def test_attach_model_risk_needs_every_intersection() -> None:
 
 
 def test_add_crime_count_features_caps_the_score() -> None:
+    # One hot corner on a chain of 200 streets. (A score can't be more than the
+    # number of streets, since it is divided by the average, so the map must be
+    # bigger than the cap.)
     G = _empty_map()
-    for n in range(1, 13):
+    for n in range(1, 202):
         G.add_node(n)
-    for n in range(1, 12):
+    for n in range(1, 201):
         G.add_edge(n, n + 1)
     counts = pd.DataFrame({                                   # one hot corner, ten quiet ones
         "node_id": [1] + list(range(3, 13)),

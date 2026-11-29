@@ -224,9 +224,12 @@ MIN_LIGHT_LENGTH_M: float = 10.0
 CRIME_HISTORY_START: date = date(2022, 1, 1)
 # Highest crime_score AND model_risk_score a street can get (same cap for both).
 # Scores are street value / average over all streets, so most streets are 0
-# and streets with crime are well above 1. CHECK against real data: pick a cap
-# that at most ~1% of streets reach (the Phase 2 report counts them).
-CRIME_SCORE_CAP: float = 10.0
+# and streets with crime are well above 1 (one past crime ~6, a typical crime
+# street ~12). 25 = about the 99th percentile on the study-area map (Nov 2026
+# check: 99th percentile 22.4), so about 1% of streets reach it and only the
+# extreme hot spots are trimmed. Re-check with the Phase 2 report line
+# "street segments at the crime_score cap" if the map or crime window changes.
+CRIME_SCORE_CAP: float = 25.0
 
 # Number types of the attributes Phase 2 adds, so load_graph can turn them
 # back from text into numbers (as GraphML stores everything as text).
