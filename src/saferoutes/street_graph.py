@@ -529,10 +529,7 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
     crime_counts.to_parquet(config.CRIME_COUNTS_MONTHLY, index=False)
     monthly_call_counts(calls_snapped).to_parquet(config.CALL_COUNTS_MONTHLY, index=False)
 
-    # Safety numbers on every street.
-    add_street_type_features(G)
-    add_light_features(G, _read_phase1_table(config.LIGHTS_CLEAN))
-        # Street features that don't depend on the date: added once.
+    # Street features that don't depend on the date: added once.
     add_street_type_features(G)
     add_light_features(G, _read_phase1_table(config.LIGHTS_CLEAN))
 
