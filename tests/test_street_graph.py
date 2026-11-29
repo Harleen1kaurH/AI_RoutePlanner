@@ -350,3 +350,22 @@ def test_save_and_load_keep_numbers_as_numbers(tmp_path: Path) -> None:
 def test_load_graph_missing_file_says_what_to_run(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="02_build_graph.py"):
         street_graph.load_graph(tmp_path / "missing.graphml")
+
+
+def test_each_cutoff_counts_only_its_own_crimes() -> None:
+    G = _empty_map()
+    G.add_node(1); G.add_node(2)
+    G.add_edge(1, 2)
+    counts = pd.DataFrame({
+        "node_id": [1, 1],
+        "month": pd.to_datetime(["2025-05-01", "2025-11-01"]),   # one before Oct 1, one in November
+        "n_person_night": [2, 4],
+    })
+
+    street_graph.add_crime_count_features(G, counts, config.TEST_CUTOFF)
+    eval_past = G.edges[1, 2, 0]["past_crimes"]
+    street_graph.add_crime_count_features(G, counts, config.DEMO_CUTOFF)
+    demo_past = G.edges[1, 2, 0]["past_crimes"]
+
+    assert eval_past == 1.0     # (2 + 0) / 2: November not seen
+    assert demo_past == 3.0     # (6 + 0) / 2: November counted

@@ -50,7 +50,6 @@ The code and `config.py` are authoritative over the PDF:
 - The node risk files are `node_risk_eval.parquet` / `node_risk_demo.parquet` with a `node_id` column, not the plan's `node_risk.parquet` / `intersection_id`.
 - The OSM network is downloaded once by `scripts/00_download_osm.py`, not inside Phase 2.
 - The plan counts **underpasses** as `isolated` = 1, but `config.EDGE_ATTRIBUTES` keeps `underpass` as a separate attribute and the cost formula reads only `isolated`. Underpasses must be folded into `isolated`, or they will never be penalized.
-- `crime_score` depends on the cut-off (`TEST_CUTOFF` for evaluation, `DEMO_CUTOFF` for the demo), but there is only one `STREET_GRAPH` path. Settle how the two versions are kept apart before implementing Phase 2.
 
 ## Report limitations to keep in mind
 

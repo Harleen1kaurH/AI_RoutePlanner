@@ -439,7 +439,7 @@ def add_crime_count_features(
 # ---------------------------------------------------------------------------
 # Save and load the graph
 # ---------------------------------------------------------------------------
-def save_graph(G: nx.MultiDiGraph, path: Path = config.STREET_GRAPH) -> None:
+def save_graph(G: nx.MultiDiGraph, path: Path) -> None:
     """Save the graph (with all edge attributes) as GraphML."""
 
     # Make data/processed/ if it doesn't exist yet, then write the file.
@@ -447,7 +447,7 @@ def save_graph(G: nx.MultiDiGraph, path: Path = config.STREET_GRAPH) -> None:
     ox.save_graphml(G, path)
 
 
-def load_graph(path: Path = config.STREET_GRAPH) -> nx.MultiDiGraph:
+def load_graph(path: Path) -> nx.MultiDiGraph:
     """Load the saved graph, restoring number types on node and edge attributes."""
     
     if not path.exists():
@@ -461,13 +461,16 @@ def load_graph(path: Path = config.STREET_GRAPH) -> nx.MultiDiGraph:
     )
 
 
-def run(cutoff: date = config.TEST_CUTOFF) -> nx.MultiDiGraph:
-    """Run all of Phase 2 and save its outputs. Returns the finished graph.
+def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
+    """Run all of Phase 2 and save its outputs. Returns the last graph saved.
 
-    Saves config.STREET_GRAPH, config.CRIME_SNAPPED, config.CRIME_COUNTS_MONTHLY
-    and config.CALL_COUNTS_MONTHLY, plus for the written report:
-        config.PHASE2_REPORT        what came in, what was dropped and why, useful counts
-        config.PHASE2_DROPPED       every dropped crime and call, with its reason
+    The map, snapping, monthly counts, lights and street types are built ONCE.
+    Then, for each (cut-off, file) in `graphs`, the crime numbers are added
+    using only crimes before that cut-off, and that copy is saved:
+        config.STREET_GRAPH_EVAL   crimes before TEST_CUTOFF (Oct 1, 2025)
+        config.STREET_GRAPH_DEMO   crimes before DEMO_CUTOFF (Jan 1, 2026)
+    Also saves config.CRIME_SNAPPED, CRIME_COUNTS_MONTHLY, CALL_COUNTS_MONTHLY,
+    PHASE2_REPORT and PHASE2_DROPPED.
     """
     reports: list[CleaningReport] = []
 
@@ -529,22 +532,30 @@ def run(cutoff: date = config.TEST_CUTOFF) -> nx.MultiDiGraph:
     # Safety numbers on every street.
     add_street_type_features(G)
     add_light_features(G, _read_phase1_table(config.LIGHTS_CLEAN))
-    add_crime_count_features(G, crime_counts, cutoff)
-    streets = [data for _, _, data in G.edges(data=True)]
-    reports.append(CleaningReport(
-        "street numbers", len(streets), len(streets),
-        notes={
-            "isolated street segments": sum(d["isolated"] for d in streets),
-            "underpass street segments": sum(d["underpass"] for d in streets),
-            "street segments with no light within 25 m": sum(d["lights_per_100m"] == 0 for d in streets),
-            "street segments with crime_score above 0": sum(d["crime_score"] > 0 for d in streets),
-            f"street segments at the crime_score cap ({config.CRIME_SCORE_CAP:g})":
-                sum(d["crime_score"] >= config.CRIME_SCORE_CAP for d in streets),
-        },
-    ))
+        # Street features that don't depend on the date: added once.
+    add_street_type_features(G)
+    add_light_features(G, _read_phase1_table(config.LIGHTS_CLEAN))
 
-    # Save the graph and the report.
-    save_graph(G)
+    # Crime numbers depend on the cut-off: one copy of the graph per cut-off.
+    # add_crime_count_features overwrites past_crimes and crime_score each time,
+    # so each copy is saved before the next one is made.
+    for cutoff, path in graphs.items():
+        add_crime_count_features(G, crime_counts, cutoff)
+        streets = [data for _, _, data in G.edges(data=True)]
+        reports.append(CleaningReport(
+            f"street numbers (crimes before {cutoff})", len(streets), len(streets),
+            notes={
+                "isolated street segments": sum(d["isolated"] for d in streets),
+                "underpass street segments": sum(d["underpass"] for d in streets),
+                "street segments with no light within 25 m": sum(d["lights_per_100m"] == 0 for d in streets),
+                "street segments with crime_score above 0": sum(d["crime_score"] > 0 for d in streets),
+                f"street segments at the crime_score cap ({config.CRIME_SCORE_CAP:g})":
+                    sum(d["crime_score"] >= config.CRIME_SCORE_CAP for d in streets),
+            },
+        ))
+        save_graph(G, path)
+
+    # Save the report.
     config.PHASE2_REPORT.parent.mkdir(parents=True, exist_ok=True)
     pd.concat([r.to_frame() for r in reports], ignore_index=True).to_csv(config.PHASE2_REPORT, index=False)
     pd.concat([dropped_crime, dropped_calls], ignore_index=True).to_parquet(config.PHASE2_DROPPED, index=False)

@@ -68,7 +68,10 @@ CRIME_COUNTS_MONTHLY: Path = DATA_PROCESSED / "crime_counts_monthly.parquet"
 CALL_COUNTS_MONTHLY: Path = DATA_PROCESSED / "call_counts_monthly.parquet"
 #   node_id (int), month (datetime, first day of month),
 #   n_calls_night_citizen, n_calls_night_urgent, n_calls_all (int)
-STREET_GRAPH: Path = DATA_PROCESSED / "street_graph.graphml"
+# Two copies of the street graph. Lights, isolation and street types are the
+# same in both; only past_crimes and crime_score differ (crimes before the cut-off).
+STREET_GRAPH_EVAL: Path = DATA_PROCESSED / "street_graph_eval.graphml"   # cut-off = TEST_CUTOFF, for Phase 6
+STREET_GRAPH_DEMO: Path = DATA_PROCESSED / "street_graph_demo.graphml"   # cut-off = DEMO_CUTOFF, for the demo
 #   edge attributes: see EDGE_ATTRIBUTES below
 
 # Phase 3 -> routing, evaluation, demo
@@ -267,7 +270,12 @@ TRAIN_LAST_CUTOFF: date = date(2025, 4, 1)   # labels end Jun 30, 2025
 VALIDATION_CUTOFF: date = date(2025, 7, 1)   # labels Jul-Sep 2025
 TEST_CUTOFF: date = date(2025, 10, 1)        # labels Oct-Dec 2025, used ONCE
 DEMO_CUTOFF: date = date(2026, 1, 1)         # "current" risk for the demo
-
+# Which graph file holds the crime numbers for which cut-off (Phase 2 saves both).
+# Matches NODE_RISK_EVAL / NODE_RISK_DEMO, so Routes 2 and 3 always use the same dates.
+STREET_GRAPHS: dict[date, Path] = {
+    TEST_CUTOFF: STREET_GRAPH_EVAL,
+    DEMO_CUTOFF: STREET_GRAPH_DEMO,
+}
 # ---------------------------------------------------------------------------
 # Routing (Phase 5)
 # ---------------------------------------------------------------------------
