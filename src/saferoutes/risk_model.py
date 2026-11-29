@@ -238,6 +238,10 @@ def predict_node_risk(
 
     Returns columns: node_id, probability, risk_score
     (risk_score = probability / mean probability, so 1 = city average).
+    Predict for EVERY intersection in the graph, not only the training rows:
+    routing.attach_model_risk needs all of them. Routing uses `probability`
+    (put on the same scale as crime_score by street_graph.street_scores);
+    risk_score is for tables and the report.
     """
     raise NotImplementedError
 

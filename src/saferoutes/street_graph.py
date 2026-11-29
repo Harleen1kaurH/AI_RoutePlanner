@@ -362,6 +362,46 @@ def add_street_type_features(G: nx.MultiDiGraph) -> None:
         data["isolated"] = int(isolated)
         data["underpass"] = int(underpass)
 
+def street_scores(
+    G: nx.MultiDiGraph,
+    node_values: pd.Series,
+    cap: float = config.CRIME_SCORE_CAP,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Turn one number per intersection into a score on every street.
+
+    This ONE function makes the crime number for BOTH safer routes, so they are
+    on the same scale and Route 2 vs Route 3 differ only in where the
+    intersection numbers come from:
+        Route 2: past night person-crime counts  (add_crime_count_features)
+        Route 3: the ML probability              (routing.attach_model_risk)
+
+    Steps:
+        1. street value = average of its two end intersections
+           (an intersection missing from node_values counts as 0)
+        2. divide by the average street value over ALL streets in G,
+           so 1 = a typical street and the city average is 1
+        3. cap at `cap`, the same cap for both routes
+
+    Example: 4 streets with values 0, 0, 1, 3 -> average 1 -> scores 0, 0, 1, 3.
+    (Dividing by the average of only the streets with crime, 2, would give
+    0, 0, 0.5, 1.5: half as strong as the ML score at the same weight.)
+
+    Returns (street values, street scores, the average), in G.edges order.
+    """
+    edges = list(G.edges())
+    values = node_values.reindex(list(G.nodes)).fillna(0.0).astype(float)
+    start = values.loc[[u for u, _ in edges]].to_numpy()
+    end = values.loc[[v for _, v in edges]].to_numpy()
+    street_value = (start + end) / 2
+
+    average = float(street_value.mean()) if len(street_value) else 0.0
+    if average > 0:
+        score = np.minimum(street_value / average, cap)
+    else:                                     # no crime anywhere: nothing to avoid
+        score = np.zeros_like(street_value)
+    return street_value, score, average
+
+
 def add_crime_count_features(
     G: nx.MultiDiGraph,
     counts: pd.DataFrame,
@@ -373,8 +413,9 @@ def add_crime_count_features(
 
     past_crimes     = average of the night person-crime counts at the
                       edge's two end intersections, from `start` up to cutoff
-    crime_score     = past_crimes / average past_crimes of the streets
-                      that HAD crime, capped at config.CRIME_SCORE_CAP (10)
+    crime_score     = past_crimes / average past_crimes over ALL streets,
+                      capped at config.CRIME_SCORE_CAP (see street_scores;
+                      Route 3's model_risk_score is made the same way)
     """
     # Keep only the months in the window: from `start`, up to (NOT including)
     # the cut-off month.
@@ -383,21 +424,12 @@ def add_crime_count_features(
 
     # Total night person-crimes per intersection in that window.
     per_node = counts.loc[in_window].groupby("node_id")["n_person_night"].sum()
-    node_total = pd.Series(0.0, index=list(G.nodes))
-    node_total.loc[per_node.index] = per_node
 
-    # For every street, Crime = the average of its two end intersections.
-    edges = list(G.edges(data=True))
-    start_node = np.array([u for u, _, _ in edges])
-    end_node = np.array([v for _, v, _ in edges])
-    past = (node_total.loc[start_node].to_numpy() + node_total.loc[end_node].to_numpy()) / 2
-
-    # Average over the streets that had crime, then divide and cap.
-    average = past[past > 0].mean() if (past > 0).any() else 1.0
-    crime_score = np.minimum(past / average, config.CRIME_SCORE_CAP)
+    # Street = average of its two ends; score = that / average over all streets, capped.
+    past, crime_score, average = street_scores(G, per_node)
 
     # Saving the numbers on every street, and the settings on the graph.
-    for i, (_, _, data) in enumerate(edges):
+    for i, (_, _, data) in enumerate(G.edges(data=True)):
         data["past_crimes"] = round(float(past[i]), 3)
         data["crime_score"] = round(float(crime_score[i]), 3)
     G.graph["crime_cutoff"] = str(cutoff)

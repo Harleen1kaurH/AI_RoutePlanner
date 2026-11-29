@@ -237,9 +237,69 @@ def test_add_crime_count_features_uses_only_crimes_before_cutoff() -> None:
 
     past = [G.edges[u, v, 0]["past_crimes"] for u, v in [(1, 2), (2, 3), (3, 4)]]
     assert past == [0.5, 3.5, 3.0]                            # node 4's crimes are not used
-    average = (0.5 + 3.5 + 3.0) / 3                           # option C: streets that had crime
+    average = (0.5 + 3.5 + 3.0) / 3                           # average over all streets
     assert G.edges[2, 3, 0]["crime_score"] == pytest.approx(3.5 / average, abs=0.001)
     assert G.graph["crime_cutoff"] == "2025-10-01"
+
+
+def test_crime_score_divides_by_the_average_over_all_streets() -> None:
+    # 4 streets with past_crimes 0, 0, 1, 3 -> average over ALL streets = 1,
+    # so scores are 0, 0, 1, 3 (not 0, 0, 0.5, 1.5 as with "streets with crime only").
+    G = _empty_map()
+    for n in range(1, 9):
+        G.add_node(n)
+    for u, v in [(1, 2), (3, 4), (5, 6), (7, 8)]:
+        G.add_edge(u, v)
+    counts = pd.DataFrame({
+        "node_id": [5, 6, 7, 8],
+        "month": pd.Timestamp("2025-05-01"),
+        "n_person_night": [1, 1, 3, 3],
+    })
+
+    street_graph.add_crime_count_features(G, counts, date(2025, 10, 1))
+
+    scores = [G.edges[u, v, 0]["crime_score"] for u, v in [(1, 2), (3, 4), (5, 6), (7, 8)]]
+    assert scores == pytest.approx([0, 0, 1, 3])
+    assert sum(scores) / len(scores) == pytest.approx(1.0)    # city average is 1
+    assert G.graph["crime_score_average"] == pytest.approx(1.0)
+
+
+def test_route2_and_route3_scores_are_on_the_same_scale() -> None:
+    # If the ML probabilities are proportional to the past counts, both routes
+    # must give EXACTLY the same street scores: same function, same scale, same cap.
+    from saferoutes import routing
+
+    G = _empty_map()
+    for n in range(1, 7):
+        G.add_node(n)
+    for u, v in [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]:
+        _add_street(G, u, v, length=100.0)
+    counts = pd.DataFrame({
+        "node_id": [2, 3, 5],
+        "month": pd.Timestamp("2025-05-01"),
+        "n_person_night": [2, 6, 1],
+    })
+    street_graph.add_crime_count_features(G, counts, date(2025, 10, 1))
+
+    per_node = {1: 0, 2: 2, 3: 6, 4: 0, 5: 1, 6: 0}
+    node_risk = pd.DataFrame({"node_id": list(per_node),
+                              "probability": [0.01 * c for c in per_node.values()],
+                              "risk_score": 0.0})
+    routing.attach_model_risk(G, node_risk)
+
+    for _, _, data in G.edges(data=True):
+        assert data["model_risk_score"] == pytest.approx(data["crime_score"], abs=0.001)
+    mean = sum(d["model_risk_score"] for _, _, d in G.edges(data=True)) / G.number_of_edges()
+    assert mean == pytest.approx(1.0, abs=0.001)
+
+
+def test_attach_model_risk_needs_every_intersection() -> None:
+    from saferoutes import routing
+
+    G = _empty_map()
+    _add_street(G, 1, 2, length=100.0)
+    with pytest.raises(ValueError, match="no ML probability"):
+        routing.attach_model_risk(G, pd.DataFrame({"node_id": [1], "probability": [0.1], "risk_score": [1.0]}))
 
 
 def test_add_crime_count_features_caps_the_score() -> None:

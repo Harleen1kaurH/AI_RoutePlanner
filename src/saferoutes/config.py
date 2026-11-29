@@ -89,8 +89,9 @@ EDGE_ATTRIBUTES: tuple[str, ...] = (
     "isolated",          # 0/1: park path, alley, parking lot, industrial
     "underpass",         # 0/1: tunnel or covered
     "past_crimes",       # avg of the two end intersections, crimes since CRIME_HISTORY_START (fallback crime number)
-    "crime_score",       # past_crimes / avg of streets that had crime, capped at CRIME_SCORE_CAP (Route 2)
-    "model_risk_score",  # ML risk, avg of two ends / city average (Route 3)
+    "crime_score",       # past_crimes / avg over ALL streets, capped at CRIME_SCORE_CAP (Route 2)
+    "model_risk_score",  # ML probability, avg of two ends / avg over ALL streets, same cap (Route 3)
+    # Both are made by street_graph.street_scores, so they are on the same scale.
 )
 
 # ---------------------------------------------------------------------------
@@ -221,7 +222,10 @@ MIN_LIGHT_LENGTH_M: float = 10.0
 
 # Crime numbers on streets count crimes from this date up to the cut-off
 CRIME_HISTORY_START: date = date(2022, 1, 1)
-# Crime score: highest crime_score a street can get
+# Highest crime_score AND model_risk_score a street can get (same cap for both).
+# Scores are street value / average over all streets, so most streets are 0
+# and streets with crime are well above 1. CHECK against real data: pick a cap
+# that at most ~1% of streets reach (the Phase 2 report counts them).
 CRIME_SCORE_CAP: float = 10.0
 
 # Number types of the attributes Phase 2 adds, so load_graph can turn them
@@ -236,7 +240,7 @@ EDGE_NUMBER_TYPES: dict[str, type] = {
     "crime_score": float,
     "model_risk_score": float,   # added later by routing.attach_model_risk
 }
-GRAPH_NUMBER_TYPES: dict[str, type] = {"crime_score_average": float}
+GRAPH_NUMBER_TYPES: dict[str, type] = {"crime_score_average": float, "model_risk_average": float}
 
 # Street-type rules for add_street_type_features
 ISOLATED_HIGHWAYS: set[str] = {"path", "track", "steps"}
