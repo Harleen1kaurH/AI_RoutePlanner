@@ -68,7 +68,10 @@ CRIME_COUNTS_MONTHLY: Path = DATA_PROCESSED / "crime_counts_monthly.parquet"
 CALL_COUNTS_MONTHLY: Path = DATA_PROCESSED / "call_counts_monthly.parquet"
 #   node_id (int), month (datetime, first day of month),
 #   n_calls_night_citizen, n_calls_night_urgent, n_calls_all (int)
-STREET_GRAPH: Path = DATA_PROCESSED / "street_graph.graphml"
+# Two copies of the street graph. Lights, isolation and street types are the
+# same in both; only past_crimes and crime_score differ (crimes before the cut-off).
+STREET_GRAPH_EVAL: Path = DATA_PROCESSED / "street_graph_eval.graphml"   # cut-off = TEST_CUTOFF, for Phase 6
+STREET_GRAPH_DEMO: Path = DATA_PROCESSED / "street_graph_demo.graphml"   # cut-off = DEMO_CUTOFF, for the demo
 #   edge attributes: see EDGE_ATTRIBUTES below
 
 # Phase 3 -> routing, evaluation, demo
@@ -88,9 +91,10 @@ EDGE_ATTRIBUTES: tuple[str, ...] = (
     "street_type",       # OSM highway tag, e.g. "primary", "footway"
     "isolated",          # 0/1: park path, alley, parking lot, industrial
     "underpass",         # 0/1: tunnel or covered
-    "past_crimes_12m",   # avg of the two end intersections (fallback crime number)
-    "crime_score",       # past_crimes_12m / city average (Route 2)
-    "model_risk_score",  # ML risk, avg of two ends / city average (Route 3)
+    "past_crimes",       # avg of the two end intersections, crimes since CRIME_HISTORY_START (fallback crime number)
+    "crime_score",       # past_crimes / avg over ALL streets, capped at CRIME_SCORE_CAP (Route 2)
+    "model_risk_score",  # ML probability, avg of two ends / avg over ALL streets, same cap (Route 3)
+    # Both are made by street_graph.street_scores, so they are on the same scale.
 )
 
 # ---------------------------------------------------------------------------
@@ -207,6 +211,57 @@ LIGHT_POSITION_ROUND_M: float = 0.1
 CRIME_NEAR_ROUTE_M: float = 50.0       # evaluation: crimes "passed" by a route
 
 # ---------------------------------------------------------------------------
+# Street graph (Phase 2)
+# ---------------------------------------------------------------------------
+MERGE_DISTANCE_M: float = 10.0   # merge intersections closer than this
+PHASE2_REPORT: Path = RESULTS / "phase2_report.csv"               # like CLEANING_REPORT
+PHASE2_DROPPED: Path = RESULTS / "phase2_dropped_points.parquet"  # every dropped crime/call + reason
+
+# offence_group values (OFFENCE_GROUPS) that count as crimes against property
+PROPERTY_GROUPS: tuple[str, ...] = ("theft", "mischief", "break_and_enter")
+
+# Lighting: streets shorter than this are treated as this long when computing lights per 100 m
+MIN_LIGHT_LENGTH_M: float = 10.0
+
+# Crime numbers on streets count crimes from this date up to the cut-off
+CRIME_HISTORY_START: date = date(2022, 1, 1)
+# Highest crime_score AND model_risk_score a street can get (same cap for both).
+# Scores are street value / average over all streets, so most streets are 0
+# and streets with crime are well above 1 (one past crime ~6, a typical crime
+# street ~12). 25 = about the 99th percentile on the study-area map (Nov 2026
+# check: 99th percentile 22.4), so about 1% of streets reach it and only the
+# extreme hot spots are trimmed. Re-check with the Phase 2 report line
+# "street segments at the crime_score cap" if the map or crime window changes.
+CRIME_SCORE_CAP: float = 25.0
+
+# Number types of the attributes Phase 2 adds, so load_graph can turn them
+# back from text into numbers (as GraphML stores everything as text).
+EDGE_NUMBER_TYPES: dict[str, type] = {
+    "lights_per_100m": float,
+    "longest_dark_gap_m": float,
+    "darkness": float,
+    "isolated": int,
+    "underpass": int,
+    "past_crimes": float,
+    "crime_score": float,
+    "model_risk_score": float,   # added later by routing.attach_model_risk
+}
+GRAPH_NUMBER_TYPES: dict[str, type] = {"crime_score_average": float, "model_risk_average": float}
+
+# Street-type rules for add_street_type_features
+ISOLATED_HIGHWAYS: set[str] = {"path", "track", "steps"}
+STREET_SIDE_FOOTWAYS: set[str] = {"sidewalk", "crossing"}      # footways that are NOT isolated
+ISOLATED_SERVICES: set[str] = {"alley", "parking_aisle", "driveway"}
+UNDERPASS_TUNNEL_TAGS: set[str] = {"yes", "building_passage"}  # not "culvert"
+# Most important first; used to pick one street_type when a street has several
+STREET_TYPE_ORDER: tuple[str, ...] = (
+    "motorway", "trunk", "primary", "secondary", "tertiary",
+    "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link",
+    "unclassified", "residential", "living_street", "pedestrian", "service",
+    "footway", "cycleway", "bridleway", "path", "steps", "track",
+)
+
+# ---------------------------------------------------------------------------
 # Time split (Phase 3)
 # ---------------------------------------------------------------------------
 LABEL_MONTHS: int = 3
@@ -215,7 +270,12 @@ TRAIN_LAST_CUTOFF: date = date(2025, 4, 1)   # labels end Jun 30, 2025
 VALIDATION_CUTOFF: date = date(2025, 7, 1)   # labels Jul-Sep 2025
 TEST_CUTOFF: date = date(2025, 10, 1)        # labels Oct-Dec 2025, used ONCE
 DEMO_CUTOFF: date = date(2026, 1, 1)         # "current" risk for the demo
-
+# Which graph file holds the crime numbers for which cut-off (Phase 2 saves both).
+# Matches NODE_RISK_EVAL / NODE_RISK_DEMO, so Routes 2 and 3 always use the same dates.
+STREET_GRAPHS: dict[date, Path] = {
+    TEST_CUTOFF: STREET_GRAPH_EVAL,
+    DEMO_CUTOFF: STREET_GRAPH_DEMO,
+}
 # ---------------------------------------------------------------------------
 # Routing (Phase 5)
 # ---------------------------------------------------------------------------

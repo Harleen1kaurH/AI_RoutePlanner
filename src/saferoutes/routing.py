@@ -18,7 +18,7 @@ from typing import Literal
 import networkx as nx
 import pandas as pd
 
-from saferoutes import config
+from saferoutes import config, street_graph
 
 RiskSource = Literal["none", "counts", "model"]
 
@@ -55,10 +55,28 @@ class Route:
 # Inputs
 # ---------------------------------------------------------------------------
 def attach_model_risk(G: nx.MultiDiGraph, node_risk: pd.DataFrame) -> None:
-    """Add model_risk_score to every edge: the average of the risk_score at
-    its two end intersections (node_risk has columns node_id, probability,
-    risk_score). Edits G in place."""
-    raise NotImplementedError
+    """Add model_risk_score to every edge. Edits G in place.
+
+    Uses the PROBABILITY column of node_risk (columns node_id, probability,
+    risk_score) and street_graph.street_scores, the same function that makes
+    crime_score: average of the two end intersections, divided by the average
+    over all streets, same cap. So crime_score and model_risk_score are on the
+    same scale and the same w_crime means the same thing for Routes 2 and 3.
+
+    Every intersection in G must have a probability; a missing one raises
+    ValueError (predict for all intersections, not only the training ones).
+    """
+    probability = node_risk.set_index("node_id")["probability"]
+    missing = set(G.nodes) - set(probability.index)
+    if missing:
+        raise ValueError(
+            f"{len(missing):,} intersections have no ML probability (e.g. {sorted(missing)[:3]}). "
+            "predict_node_risk must cover every intersection in the graph."
+        )
+    _, score, average = street_graph.street_scores(G, probability)
+    for i, (_, _, data) in enumerate(G.edges(data=True)):
+        data["model_risk_score"] = round(float(score[i]), 3)
+    G.graph["model_risk_average"] = round(average, 6)
 
 
 def nearest_node(G: nx.MultiDiGraph, x: float, y: float) -> int:

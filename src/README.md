@@ -104,7 +104,7 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 
 | File | Contents |
 |---|---|
-| `street_graph.graphml` | Intersections (nodes with x, y) and streets (edges). Every street carries: length, lights_per_100m, longest_dark_gap_m, darkness, street_type, isolated, underpass, past_crimes_12m, crime_score |
+| `street_graph.graphml` | Intersections (nodes with x, y) and streets (edges). Every street carries: length, lights_per_100m, longest_dark_gap_m, darkness, street_type, isolated, underpass, past_crimes, crime_score (past_crimes ÷ average over all streets, capped at `CRIME_SCORE_CAP`) |
 | `crime_snapped.parquet` | `crime_clean` + `node_id` and `snap_distance_m` |
 | `crime_counts_monthly.parquet` | node_id, month, n_person_night, n_all, n_property, n_mischief, n_theft |
 | `call_counts_monthly.parquet` | node_id, month, n_calls_night_citizen, n_calls_night_urgent, n_calls_all |
@@ -161,6 +161,8 @@ The feature names, grouped for the ablation check, are in `FEATURE_GROUPS` at th
 | 1. Shortest | `"none"` | length |
 | 2. Safer, rules | `"counts"` | length × (1 + w_crime·crime_score + w_dark·darkness + w_isolated·isolated) |
 | 3. Safer, ML | `"model"` | same, with `model_risk_score` instead of `crime_score` |
+
+Both crime numbers are made by the same function, `street_graph.street_scores`: average of the street's two end intersections (past crimes for Route 2, ML probability for Route 3), divided by the average over **all** streets, with the same cap. So both have a city average of 1 and the same `w_crime` means the same thing; the comparison measures the risk source, not a scale difference.
 
 **Input:** the graph from Phase 2, `node_risk_*.parquet` from Phase 3, a start and end intersection, and `Weights`.
 
