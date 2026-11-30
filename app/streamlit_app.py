@@ -30,7 +30,7 @@ import pandas as pd
 import streamlit as st
 from pyproj import Transformer
 
-from saferoutes import config, routing, street_graph
+from saferoutes import config, evaluation, routing, street_graph
 from saferoutes.routing import RiskSource, Route, Weights
 
 # ---------------------------------------------------------------------------
@@ -63,6 +63,14 @@ WEIGHT_SLIDERS: dict[str, tuple[str, str]] = {
     "dark": ("Dark streets", "Avoid streets with few or no street lights."),
     "isolated": ("Isolated paths", "Avoid park paths, alleys, parking lots and underpasses."),
 }
+# A click farther than this from any intersection is ignored (e.g. a click in
+# the river or outside the study area would otherwise snap somewhere odd).
+MAX_CLICK_DISTANCE_M: float = 150.0
+
+# How many night crimes one "Add incident" click adds at an intersection.
+# Click the same spot again to add more.
+FAKE_CRIMES_PER_INCIDENT: int = 1
+
 WEIGHT_MAX: float = 2.0     # slider range is 0 to this
 WEIGHT_STEP: float = 0.1
 
@@ -252,6 +260,11 @@ def _reset_weights() -> None:
 def preset_trip_picker(G: nx.MultiDiGraph) -> None:
     """Sidebar dropdown of ready-made demo trips. Picking one sets the start
     and end in st.session_state, so the demo doesn't depend on lucky clicks."""
+    # A map click asked for the dropdown to go back to "None" (see pick_points).
+    # A widget's value can only be changed BEFORE it is drawn, so it's done here.
+    if st.session_state.pop("clear_preset", False):
+        st.session_state["preset"] = NO_PRESET
+
     st.sidebar.selectbox(
         "Demo trip",
         [NO_PRESET, *PRESET_TRIPS],
@@ -274,16 +287,68 @@ def _apply_preset(G: nx.MultiDiGraph) -> None:
 # ---------------------------------------------------------------------------
 # 4. Clicking on the map
 # ---------------------------------------------------------------------------
-def pick_points(G: nx.MultiDiGraph, lat: float, lon: float) -> None:
+def read_new_click(map_output: dict | None) -> tuple[float, float] | None:
+    """The (lat, lon) of a NEW click on the map, or None.
+
+    The map widget reports its last click on every re-run, not just once, so
+    moving a slider would "replay" the old click. We remember the click we
+    already handled in st.session_state["last_click"] and skip it.
+    """
+    clicked = (map_output or {}).get("last_clicked")
+    if not clicked:
+        return None
+    point = (clicked["lat"], clicked["lng"])
+    if point == st.session_state["last_click"]:
+        return None
+    st.session_state["last_click"] = point
+    return point
+
+
+TOO_FAR_MESSAGE: str = (
+    f"No street within {MAX_CLICK_DISTANCE_M:.0f} m of that click. Click closer to a street."
+)
+
+
+def snap_click(G: nx.MultiDiGraph, lat: float, lon: float) -> int | None:
+    """The intersection nearest a click, or None if it's farther than
+    MAX_CLICK_DISTANCE_M (a click in the river or outside the study area)."""
+    node = snap_to_node(G, lat, lon)
+    x, y = to_metres(lat, lon)
+    distance = ((G.nodes[node]["x"] - x) ** 2 + (G.nodes[node]["y"] - y) ** 2) ** 0.5
+    return node if distance <= MAX_CLICK_DISTANCE_M else None
+
+
+def pick_points(G: nx.MultiDiGraph, lat: float, lon: float) -> str | None:
     """Handle one click in "pick start/end" mode: 1st click = start,
     2nd = end, 3rd = a new start (the old trip is cleared).
-    The click is snapped to the nearest intersection with routing.nearest_node."""
-    raise NotImplementedError
+
+    The click is snapped to the nearest intersection with routing.nearest_node.
+    Returns a short message to show the user if the click was not used, else None.
+    """
+    node = snap_click(G, lat, lon)
+    if node is None:
+        return TOO_FAR_MESSAGE
+
+    state = st.session_state
+    if state["start"] is None or state["end"] is not None:
+        # No trip yet, or a full trip already: this click starts a new trip.
+        state["start"], state["end"] = node, None
+    elif node == state["start"]:
+        return "That's the start point. Click somewhere else for the end."
+    else:
+        state["end"] = node
+
+    # The trip is now the user's own, not a demo trip: reset the dropdown.
+    state["clear_preset"] = True
+    return None
 
 
 def current_trip() -> tuple[int, int] | None:
     """(start node, end node) if both are chosen, else None."""
-    raise NotImplementedError
+    start, end = st.session_state["start"], st.session_state["end"]
+    if start is None or end is None:
+        return None
+    return start, end
 
 
 # ---------------------------------------------------------------------------
@@ -292,13 +357,49 @@ def current_trip() -> tuple[int, int] | None:
 def add_incident(data: DemoData, node: int) -> None:
     """Demo button: add one fake night crime at an intersection, raising the
     crime numbers on its streets so the routes change. Edits data.G in place
-    and remembers the old values, so reset_incidents can undo it."""
-    raise NotImplementedError
+    and remembers the old values, so reset_incidents can undo it.
+
+    Same arithmetic as Phase 2 (street_graph.street_scores):
+        past_crimes = average of the street's two end intersections
+                      -> one more crime at one end adds 1/2
+                         (a loop street that starts and ends here adds 1)
+        crime_score = past_crimes / city average, capped at CRIME_SCORE_CAP
+    The city average is kept as Phase 2 saved it: one crime among ~337,000
+    streets barely moves it, and keeping it fixed means no other street changes.
+
+    Only Route 2 reacts. Route 3's model_risk_score is the model's prediction
+    made at DEMO_CUTOFF; a new crime would only change it after re-training.
+    The fake crime is NOT added to night_crimes, so "Past reports within 50 m"
+    stays real data.
+    """
+    G = data.G
+    average = G.graph["crime_score_average"]
+
+    # Every street that starts or ends at this intersection. A MultiDiGraph
+    # stores each direction (and each parallel street) as its own edge,
+    # identified by (u, v, key); the set removes a loop street counted twice.
+    streets = set(G.in_edges(node, keys=True)) | set(G.out_edges(node, keys=True))
+
+    for u, v, key in streets:
+        edge = G.edges[u, v, key]
+        # Remember the ORIGINAL values the first time this street changes.
+        if (u, v, key) not in data.saved_edges:
+            data.saved_edges[(u, v, key)] = (edge["past_crimes"], edge["crime_score"])
+
+        ends_here = (u == node) + (v == node)            # 1 for a normal street, 2 for a loop
+        edge["past_crimes"] += FAKE_CRIMES_PER_INCIDENT * ends_here / 2
+        edge["crime_score"] = min(edge["past_crimes"] / average, config.CRIME_SCORE_CAP)
+
+    data.incidents.append(node)
 
 
 def reset_incidents(data: DemoData) -> None:
     """Undo every fake incident: put the saved street values back."""
-    raise NotImplementedError
+    for (u, v, key), (past_crimes, crime_score) in data.saved_edges.items():
+        edge = data.G.edges[u, v, key]
+        edge["past_crimes"], edge["crime_score"] = past_crimes, crime_score
+    data.saved_edges.clear()
+    data.incidents.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -308,15 +409,54 @@ def compute_routes(
     data: DemoData, source: int, target: int, weights: Weights
 ) -> dict[RiskSource, Route]:
     """The three routes (or two, if the ML risk isn't loaded), keyed
-    "none", "counts", "model"."""
-    raise NotImplementedError
+    "none", "counts", "model". Raises nx.NetworkXNoPath if there is no route.
+
+    Streamlit re-runs the page for every click, even ones that don't change
+    the trip (e.g. switching the click mode). A* over the whole city takes a
+    moment, so the last answer is kept in st.session_state and reused while
+    the trip, the weights and the fake incidents are all the same.
+    """
+    question = (source, target, weights, tuple(data.incidents), data.has_model)
+    saved = st.session_state.get("route_cache")
+    if saved is not None and saved[0] == question:
+        return saved[1]
+
+    if data.has_model:
+        routes = routing.three_routes(data.G, source, target, weights)
+    else:   # Phase 3 not ready: Routes 1 and 2 only
+        routes = {
+            "none": routing.shortest_route(data.G, source, target),
+            "counts": routing.safer_route_counts(data.G, source, target, weights),
+        }
+    st.session_state["route_cache"] = (question, routes)
+    return routes
 
 
 def route_stats(data: DemoData, routes: dict[RiskSource, Route]) -> pd.DataFrame:
     """One row per route: length, extra % vs shortest, past reports within 50 m,
-    % lit, isolated metres, A* nodes expanded. Flags routes longer than
-    config.MAX_DETOUR_RATIO x the shortest."""
-    raise NotImplementedError
+    % lit and isolated metres. Flags routes longer than
+    config.MAX_DETOUR_RATIO x the shortest.
+
+    The measuring itself is Phase 6's evaluation.route_measures, so the demo
+    table and the report measure routes the same way. Here it is given the
+    past night crimes (data.night_crimes) instead of the test-period ones.
+    """
+    shortest_m = routes["none"].length_m
+    rows = []
+    for risk_source, route in routes.items():
+        measures = evaluation.route_measures(data.G, route, data.night_crimes)
+        extra = route.length_m / shortest_m - 1 if shortest_m > 0 else 0.0
+        too_long = route.length_m > config.MAX_DETOUR_RATIO * shortest_m
+        rows.append({
+            "Route": ROUTE_STYLE[risk_source][0],
+            "Length (km)": round(route.length_m / 1000, 2),
+            "Extra vs shortest": "—" if risk_source == "none" else f"+{extra:.0%}",
+            "Past reports within 50 m": int(measures["crimes_passed"]),
+            "% lit": round(measures["pct_lit"]),
+            "Isolated (m)": round(measures["isolated_m"]),
+            "Note": f"over +{config.MAX_DETOUR_RATIO - 1:.0%} detour" if too_long else "",
+        })
+    return pd.DataFrame(rows).set_index("Route")
 
 
 # ---------------------------------------------------------------------------
