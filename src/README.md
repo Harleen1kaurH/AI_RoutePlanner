@@ -121,32 +121,43 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 
 ---
 
-### `risk_model.py`: Phase 3, the ML model 🟡
+### `risk_model.py`: Phase 3, the ML model ✅
 
 **Owner:** ML person
 
 **What it does:** for every intersection, predicts the chance of at least one night-time crime against the person in the next 3 months. It builds the training table (features from **before** each cut-off date, label from **after** it), trains and compares three models (simple count, logistic regression, gradient boosting), runs health checks, calibrates the probabilities, and saves a risk number for every intersection.
 
-**Input:** `street_graph_eval.graphml`, `crime_counts_monthly`, `call_counts_monthly`, `lights_clean`, `stops_clean`, `venues_clean`.
+**Run:** `python scripts/03_train_model.py` (everything except the test score), then **once**, when the model is final, `python scripts/03_train_model.py --final-test`. A second `--final-test` refuses unless `--rerun-test` is given, and re-runs are logged.
+
+**Input:** `street_graph_eval.graphml`, `crime_counts_monthly`, `lights_clean` (required); `call_counts_monthly`, `stops_clean`, `venues_clean` (optional: their features are left out if missing). Node-ID files are read with `street_graph.read_node_table` (map ID check).
 
 **Output:**
 
 | File | Contents |
 |---|---|
-| `data/processed/training_table.parquet` | node_id, cutoff, feature columns, label (0/1), n_future |
-| `data/processed/risk_model.joblib` | The trained model |
-| `data/processed/node_risk_eval.parquet` | node_id, probability, risk_score at the **test** cut-off (Oct 1, 2025), for the evaluation |
+| `data/processed/training_table.parquet` | node_id, cutoff, feature columns, label (0/1, missing at the demo cut-off), n_future |
+| `data/processed/risk_model.joblib` | `{"eval": RiskModel, "demo": RiskModel}`: model + calibrator + feature list |
+| `data/processed/node_risk_eval.parquet` | node_id, probability (calibrated), risk_score at the **test** cut-off (Oct 1, 2025), for the evaluation |
 | `data/processed/node_risk_demo.parquet` | Same, at the **demo** cut-off (Jan 1, 2026) |
-| `results/experiment_log.csv` | One row per experiment: features, settings, scores |
+| `results/experiment_log.csv` | One row per run: stage, model, settings, feature groups, scores |
+| `results/model_scores.csv` | Validation (and train) scores of the baseline and every setting tried |
+| `results/ablation.csv` | Validation scores with one feature group removed |
+| `results/single_feature_auc.csv` | Validation AUC of each feature on its own |
+| `results/health_checks.csv` | Leakage, shuffled-label and overfitting checks, pass/fail |
+| `results/calibration.csv` | Predicted vs observed by risk decile (validation; test rows added by `--final-test`) |
+| `results/test_scores.csv`, `decision_gate_check1.csv` | Only with `--final-test`: test scores with 1,000-resample ranges, and Phase 4 check 1 |
 
-**Main functions:**
-- Building the table: `make_cutoffs`, `build_static_node_features`, `build_time_features`, `build_labels`, `build_training_table`, `split_by_cutoff`
-- Models: `naive_scores`, `train_logistic`, `train_boosting`, `predict_proba`
-- Scores: `evaluate_scores` (AUC, PR-AUC, PAI@5%, Brier), `pai_at`, `bootstrap_ci`
-- Checks: `shuffled_label_auc` (leakage), `ablation` (which feature groups matter), `log_run`
-- Output: `calibrate`, `predict_node_risk`, `save_model`, `load_model`
-
-The feature names, grouped for the ablation check, are in `FEATURE_GROUPS` at the top of the file.
+**How it works:**
+- **Rows:** every intersection in the graph at every cut-off (1st of each month, Jan 2022 to Oct 2025, plus the demo cut-off). Counts are stored once as an intersection × month grid of running totals, so each window is one subtraction.
+- **Features** (`FEATURE_GROUPS`): crime history (1/3/12/36 months, and a count where a crime 6 months old counts half, `DECAY_HALF_LIFE_MONTHS`), other crimes, crimes at intersections within 250 m, lighting, street form (main roads, paths, how many intersections nearby), season (month of the cut-off), bus stops and bars, calls for service.
+- **Split:** train = cut-offs up to Apr 1, 2025; validation = Jul 1, 2025; test = Oct 1, 2025. Settings (`LOGISTIC_C_GRID`, `BOOSTING_GRID`) are compared on validation AUC; the best ML model is kept.
+- **Health checks** (`results/health_checks.csv`):
+  - *Leakage:* the model is suspect if it removes more than 80% of the error left by the best single feature on its own (`LEAKAGE_ERROR_SHARE`, single-feature AUCs in `results/single_feature_auc.csv`). A fixed limit like 0.95 doesn't fit this data: one past count already reaches about 0.96.
+  - *Shuffled labels:* the real model must beat every shuffled-label run (`SHUFFLED_SEEDS`) by `SHUFFLED_MIN_GAP`. With labels this rare the shuffled AUC lands well below 0.5 (the busiest corners, where the real cases are, get below-average scores by chance), so "≈ 0.5" is not the test.
+  - *Overfitting:* train vs validation AUC. *Ablation* on a 1M-row sample.
+  - Scores are also given on *active* corners (any past crime or call), because the many corners with no activity make the all-corner AUC look higher.
+- **Calibration:** class weighting makes raw probabilities far too high, so a Platt step is fitted on the validation predictions of the model trained on train only. The eval model is then refitted on every row whose labels end before the test cut-off (train + validation), the demo model on every row whose labels end before the demo cut-off, and both reuse that calibrator. Platt keeps the order, so AUC and PAI don't change.
+- **Decision gate check 1** (`--final-test`): the model's AUC and PAI@5% ranges must sit entirely above the baseline's, and calibration must pass (`CALIBRATION_RATIO_RANGE`, `CALIBRATION_SLOPE_RANGE`, fixed before the test).
 
 **Used by:** `routing` (Route 3), `evaluation`, the app.
 

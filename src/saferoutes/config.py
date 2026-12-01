@@ -80,11 +80,24 @@ STREET_GRAPH_DEMO: Path = DATA_PROCESSED / "street_graph_demo.graphml"   # cut-o
 
 # Phase 3 -> routing, evaluation, demo
 TRAINING_TABLE: Path = DATA_PROCESSED / "training_table.parquet"
-#   node_id, cutoff, <feature columns>, label (0/1), n_future (int)
+#   node_id (int), cutoff (datetime), <risk_model.FEATURE_GROUPS columns, float32>,
+#   label (float: 1/0, missing where the 3 label months go past DATA_END, e.g. DEMO_CUTOFF),
+#   n_future (float, same)
 NODE_RISK_EVAL: Path = DATA_PROCESSED / "node_risk_eval.parquet"   # cut-off = TEST_CUTOFF
 NODE_RISK_DEMO: Path = DATA_PROCESSED / "node_risk_demo.parquet"   # cut-off = DEMO_CUTOFF
-#   node_id (int), probability (float 0-1), risk_score (float, 1 = city average)
+#   node_id (int), probability (float 0-1, calibrated), risk_score (float, 1 = city average)
 MODEL_FILE: Path = DATA_PROCESSED / "risk_model.joblib"
+#   {"eval": RiskModel, "demo": RiskModel}: see risk_model.RiskModel
+
+# Phase 3 results (for the report)
+EXPERIMENT_LOG: Path = RESULTS / "experiment_log.csv"          # one row per model run
+MODEL_SCORES: Path = RESULTS / "model_scores.csv"              # validation scores of every model tried
+ABLATION_RESULTS: Path = RESULTS / "ablation.csv"              # validation scores with one feature group removed
+SINGLE_FEATURE_AUC: Path = RESULTS / "single_feature_auc.csv"  # validation AUC of each feature on its own
+HEALTH_CHECKS: Path = RESULTS / "health_checks.csv"            # leakage and shuffled-label checks, pass/fail
+CALIBRATION_TABLE: Path = RESULTS / "calibration.csv"          # predicted vs observed, by risk decile
+TEST_SCORES: Path = RESULTS / "test_scores.csv"                # final test (made only with --final-test)
+DECISION_GATE_CHECK1: Path = RESULTS / "decision_gate_check1.csv"   # Phase 4, check 1 (with --final-test)
 
 # Edge attributes every street in STREET_GRAPH_EVAL / STREET_GRAPH_DEMO must carry
 EDGE_ATTRIBUTES: tuple[str, ...] = (
@@ -274,6 +287,44 @@ TRAIN_LAST_CUTOFF: date = date(2025, 4, 1)   # labels end Jun 30, 2025
 VALIDATION_CUTOFF: date = date(2025, 7, 1)   # labels Jul-Sep 2025
 TEST_CUTOFF: date = date(2025, 10, 1)        # labels Oct-Dec 2025, used ONCE
 DEMO_CUTOFF: date = date(2026, 1, 1)         # "current" risk for the demo
+
+# Features (Phase 3)
+DECAY_HALF_LIFE_MONTHS: float = 6.0   # pn_decayed: a crime 6 months old counts half
+# street_type values that count as a main road for n_main_roads
+MAIN_ROAD_TYPES: frozenset[str] = frozenset({
+    "motorway", "trunk", "primary", "secondary", "tertiary",
+    "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link",
+})
+
+# Model choice (Phase 3). Settings tried on VALIDATION; the best by AUC is kept.
+LOGISTIC_C_GRID: tuple[float, ...] = (0.1, 1.0)
+BOOSTING_GRID: tuple[dict[str, float | int], ...] = (
+    {"learning_rate": 0.1, "max_leaf_nodes": 15, "min_samples_leaf": 1000, "l2_regularization": 1.0, "max_iter": 200},
+    {"learning_rate": 0.05, "max_leaf_nodes": 31, "min_samples_leaf": 500, "l2_regularization": 1.0, "max_iter": 400},
+    {"learning_rate": 0.05, "max_leaf_nodes": 63, "min_samples_leaf": 200, "l2_regularization": 0.0, "max_iter": 400},
+)
+
+# Health checks (Phase 3)
+# Leakage: a fixed AUC limit (e.g. 0.95) doesn't fit this data. Night crime is so
+# concentrated that ONE past count (all_12m) already reaches ~0.96 on its own.
+# Instead, compare with the best single feature: a model is suspect if it removes
+# more than (1 - LEAKAGE_ERROR_SHARE) of the error the best single feature leaves,
+#   suspect  if  (1 - model AUC) < LEAKAGE_ERROR_SHARE * (1 - best single-feature AUC)
+# e.g. best single 0.956 -> suspect above 0.991. Leaked future crimes push AUC to ~1.
+LEAKAGE_ERROR_SHARE: float = 0.2
+# Shuffled labels: with labels this rare (<1 % of rows), a model trained on shuffled
+# labels does NOT land at AUC 0.5 (it lands well below; see the Phase 3 notes), so the
+# check is: the real model's validation AUC must beat EVERY shuffled run by this much.
+SHUFFLED_SEEDS: tuple[int, ...] = (1, 2, 3)
+SHUFFLED_MIN_GAP: float = 0.2
+HEALTH_CHECK_MAX_ROWS: int = 1_000_000   # shuffled-label and ablation runs use a random sample this big
+BOOTSTRAP_RESAMPLES: int = 1_000
+
+# Calibration check (Phase 4, check 1). Fixed BEFORE looking at the test set.
+#   ratio = mean predicted probability / observed share of label 1
+#   slope = slope of a logistic fit of label on logit(predicted); 1 = perfect
+CALIBRATION_RATIO_RANGE: tuple[float, float] = (0.8, 1.25)
+CALIBRATION_SLOPE_RANGE: tuple[float, float] = (0.8, 1.2)
 # Which graph file holds the crime numbers for which cut-off (Phase 2 saves both).
 # Matches NODE_RISK_EVAL / NODE_RISK_DEMO, so Routes 2 and 3 always use the same dates.
 STREET_GRAPHS: dict[date, Path] = {
