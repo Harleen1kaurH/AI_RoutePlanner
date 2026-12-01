@@ -12,10 +12,16 @@ Output files:
 
 Every edge must end up with the attributes listed in config.EDGE_ATTRIBUTES
 (except model_risk_score, which routing.attach_model_risk adds later).
+
+Node IDs are the numbers 0, 1, 2, ... given by the merge, so they only mean
+something for the map they came from. Every saved file with a node_id column
+is stamped with that map's ID (map_id); read those files with read_node_table,
+which refuses a file made from a different map.
 """
 
 from __future__ import annotations
 
+import hashlib
 import warnings
 from datetime import date
 from pathlib import Path
@@ -25,6 +31,7 @@ import networkx as nx
 import numpy as np
 import osmnx as ox
 import pandas as pd
+import pyarrow.parquet as pq
 import shapely
 from scipy.spatial import cKDTree
 from shapely.geometry import LineString
@@ -130,6 +137,70 @@ def keep_largest_piece(G: nx.MultiDiGraph) -> tuple[nx.MultiDiGraph, int]:
     # Keep only that piece/land. '.copy()' makes it a real, separate graph
     n_removed = G.number_of_nodes() - len(largest)
     return G.subgraph(largest).copy(), n_removed
+
+
+# ---------------------------------------------------------------------------
+# Map ID: ties every node_id file to the map its IDs came from
+# ---------------------------------------------------------------------------
+def map_id(G: nx.MultiDiGraph) -> str:
+    """A short ID for this exact set of intersections: a hash of every node ID
+    with its position (rounded to 0.1 m).
+
+    Merging gives nodes the numbers 0, 1, 2, ..., so two different merges
+    (new OSM download, other merge distance, other OSMnx version) can reuse
+    the same numbers for different corners. Their map IDs differ, so mixing
+    files from the two maps is caught instead of silently giving wrong routes.
+    The eval and demo graphs share one map, so they have the same map ID.
+    """
+    nodes = sorted(G.nodes)
+    table = np.array(
+        [(n, round(G.nodes[n]["x"] * 10), round(G.nodes[n]["y"] * 10)) for n in nodes],
+        dtype=np.int64,
+    ).reshape(-1, 3)
+    return hashlib.sha256(table.tobytes()).hexdigest()[:16]
+
+
+MAP_ID_KEY: bytes = b"saferoutes_map_id"   # key in the Parquet file's metadata
+
+
+def save_node_table(table: pd.DataFrame, path: Path, G: nx.MultiDiGraph) -> None:
+    """Save a table with a node_id column to Parquet, stamped with map_id(G).
+
+    Use this (not .to_parquet) for every file keyed by node_id: crime_snapped,
+    the monthly counts, training_table and node_risk_*.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table.to_parquet(path, index=False)   # keeps GeoParquet "geo" metadata for GeoDataFrames
+
+    # Add the map ID next to the metadata pandas / geopandas already wrote.
+    stored = pq.read_table(path)
+    metadata = {**(stored.schema.metadata or {}), MAP_ID_KEY: map_id(G).encode()}
+    pq.write_table(stored.replace_schema_metadata(metadata), path)
+
+
+def read_node_table(path: Path, G: nx.MultiDiGraph) -> pd.DataFrame:
+    """Read a file saved by save_node_table, checking it was made from map G.
+
+    Raises ValueError if the file has no map ID or a different one: its node
+    IDs would point at the wrong intersections. Fix by re-running the phase
+    that made the file (or every phase from 02_build_graph.py on).
+    Returns a GeoDataFrame if the file has geometry, else a DataFrame, with
+    the map ID in .attrs["map_id"].
+    """
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found.")
+    metadata = pq.read_schema(path).metadata or {}
+    expected = map_id(G)
+    found = metadata.get(MAP_ID_KEY, b"").decode() or None
+    if found != expected:
+        raise ValueError(
+            f"{path.name} was made from a different street map (map ID {found}, this map is "
+            f"{expected}), so its node IDs point at the wrong intersections. Re-run the phase "
+            "that made it, and use the street graph and data files from the same 02_build_graph.py run."
+        )
+    table = gpd.read_parquet(path) if b"geo" in metadata else pd.read_parquet(path)
+    table.attrs["map_id"] = found
+    return table
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +544,8 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
         config.STREET_GRAPH_DEMO   crimes before DEMO_CUTOFF (Jan 1, 2026)
     Also saves config.CRIME_SNAPPED, CRIME_COUNTS_MONTHLY, CALL_COUNTS_MONTHLY
     (only if Phase 1 made CALLS_CLEAN), PHASE2_REPORT and PHASE2_DROPPED.
+    Both graphs carry G.graph["map_id"], and every node_id file is stamped
+    with the same ID (save_node_table).
     """
     reports: list[CleaningReport] = []
 
@@ -495,10 +568,13 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
         },
     ))
 
+    # Stamp the map: node IDs only mean something for this exact map.
+    G.graph["map_id"] = map_id(G)
+
     # Crimes -> nearest intersection.
     crime = _read_phase1_table(config.CRIME_CLEAN)
     crime_snapped, n_crime_dropped = snap_to_nodes(crime, G)
-    crime_snapped.to_parquet(config.CRIME_SNAPPED, index=False)
+    save_node_table(crime_snapped, config.CRIME_SNAPPED, G)
     dropped_crime = _dropped_points(crime, crime_snapped, "offence_id", "crime", G)
     is_label = crime_snapped["is_person"] & crime_snapped["is_night"]
     reports.append(CleaningReport(
@@ -515,7 +591,7 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
 
     # Monthly crime counts per intersection
     crime_counts = monthly_crime_counts(crime_snapped)
-    crime_counts.to_parquet(config.CRIME_COUNTS_MONTHLY, index=False)
+    save_node_table(crime_counts, config.CRIME_COUNTS_MONTHLY, G)
 
     # Calls for service -> nearest intersection -> monthly counts. Optional,
     # like in Phase 1: skipped with a warning if Phase 1 had no calls file.
@@ -532,9 +608,10 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
                 "intersections with at least one call": int(calls_snapped["node_id"].nunique()),
             },
         ))
-        monthly_call_counts(calls_snapped).to_parquet(config.CALL_COUNTS_MONTHLY, index=False)
+        save_node_table(monthly_call_counts(calls_snapped), config.CALL_COUNTS_MONTHLY, G)
     else:
-        # An older call-counts file (if any) is left alone.
+        # An older call-counts file is left alone: its map ID no longer
+        # matches if the map changed, so read_node_table will refuse it.
         warnings.warn(
             f"Skipping calls for service: {config.CALLS_CLEAN} not found "
             f"(no {config.CALL_COUNTS_MONTHLY.name} is made; Phase 3 must leave out the calls features).",

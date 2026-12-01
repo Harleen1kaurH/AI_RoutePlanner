@@ -111,6 +111,8 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 
 **Main functions:** `load_osm_walk_graph` → `keep_largest_piece` → `snap_to_nodes` (crimes and calls) → `monthly_crime_counts`, `monthly_call_counts` → `add_light_features`, `add_street_type_features`, `add_crime_count_features` → `save_graph`. `load_graph` reads the saved graph back for later phases.
 
+**Map ID:** merging numbers the nodes 0, 1, 2, ..., so a node ID only means something for the map it came from. `street_graph.map_id(G)` hashes every node ID with its position; both graphs carry it as `G.graph["map_id"]`, and every file with a `node_id` column is saved with `save_node_table` (stamps the ID in the Parquet metadata) and read with `read_node_table` (raises if the ID differs). Phase 3 must save `training_table` and `node_risk_*` the same way.
+
 **Drops:** everything Phase 2 receives is already inside the study area, so the only drop is "more than 30 m from an intersection" (put the count in the Phase 2 report).
 
 **Important:** the crime numbers on streets count only crimes **before a cut-off date** (Oct 1, 2025 by default), so the evaluation never sees the crimes it's tested on.
@@ -214,7 +216,7 @@ Both crime numbers are made by the same function, `street_graph.street_scores`: 
 | `node_risk_eval.parquet` | `risk_model` | `routing` (via `evaluation`) |
 | `node_risk_demo.parquet` | `risk_model` | `routing` (via the app) |
 
-Exact column names and types are listed next to each path in `config.py`. **If you change a column, update `config.py`, this table and the main README, and tell the team.**
+Files with a `node_id` column are stamped with the map ID: write them with `street_graph.save_node_table`, read them with `street_graph.read_node_table`. Exact column names and types are listed next to each path in `config.py`. **If you change a column, update `config.py`, this table and the main README, and tell the team.**
 
 ---
 

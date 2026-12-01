@@ -242,6 +242,8 @@ def predict_node_risk(
     routing.attach_model_risk needs all of them. Routing uses `probability`
     (put on the same scale as crime_score by street_graph.street_scores);
     risk_score is for tables and the report.
+    Save node_risk_* (and training_table) with street_graph.save_node_table,
+    so routing can check they match the street map.
     """
     raise NotImplementedError
 

@@ -371,7 +371,7 @@ def test_each_cutoff_counts_only_its_own_crimes() -> None:
     assert demo_past == 3.0     # (6 + 0) / 2: November counted
 
 # ---------------------------------------------------------------------------
-# run(): a small map to run Phase 2 on
+# Map ID: node_id files must come from the same map as the graph
 # ---------------------------------------------------------------------------
 def _small_map() -> nx.MultiDiGraph:
     """Three corners in a row, 100 m apart, with two streets."""
@@ -381,6 +381,56 @@ def _small_map() -> nx.MultiDiGraph:
     _add_street(G, 0, 1, 100.0, highway="residential")
     _add_street(G, 1, 2, 100.0, highway="residential")
     return G
+
+
+def test_map_id_changes_when_node_ids_point_at_other_corners() -> None:
+    G = _small_map()
+    renumbered = nx.relabel_nodes(G, {0: 2, 2: 0})            # same numbers, swapped corners
+    moved = _small_map()
+    moved.nodes[2]["x"] += 50
+
+    assert street_graph.map_id(G) == street_graph.map_id(_small_map())   # same map, same ID
+    assert street_graph.map_id(renumbered) != street_graph.map_id(G)
+    assert street_graph.map_id(moved) != street_graph.map_id(G)
+
+
+def test_node_table_round_trip_and_refuses_another_map(tmp_path: Path) -> None:
+    G = _small_map()
+    other = nx.relabel_nodes(G, {0: 2, 2: 0})
+    counts = pd.DataFrame({"node_id": [0, 2], "n_all": [3, 1]})
+    points = _points([(X0, Y0)], node_id=[0])
+
+    street_graph.save_node_table(counts, tmp_path / "counts.parquet", G)
+    street_graph.save_node_table(points, tmp_path / "points.parquet", G)
+
+    loaded = street_graph.read_node_table(tmp_path / "counts.parquet", G)
+    pd.testing.assert_frame_equal(loaded, counts)
+    assert loaded.attrs["map_id"] == street_graph.map_id(G)
+    geo = street_graph.read_node_table(tmp_path / "points.parquet", G)
+    assert isinstance(geo, gpd.GeoDataFrame) and geo.crs == config.CRS_METRES   # geometry kept
+    with pytest.raises(ValueError, match="different street map"):
+        street_graph.read_node_table(tmp_path / "counts.parquet", other)
+
+
+def test_read_node_table_refuses_an_unstamped_file(tmp_path: Path) -> None:
+    path = tmp_path / "old.parquet"
+    pd.DataFrame({"node_id": [0]}).to_parquet(path)          # saved without a map ID
+
+    with pytest.raises(ValueError, match="different street map"):
+        street_graph.read_node_table(path, _small_map())
+
+
+def test_attach_model_risk_refuses_risk_from_another_map() -> None:
+    from saferoutes import routing
+
+    G = _small_map()
+    risk = pd.DataFrame({"node_id": [0, 1, 2], "probability": [0.1, 0.2, 0.3], "risk_score": [0.5, 1.0, 1.5]})
+    risk.attrs["map_id"] = street_graph.map_id(nx.relabel_nodes(G, {0: 2, 2: 0}))   # every node present, wrong map
+
+    with pytest.raises(ValueError, match="different street map"):
+        routing.attach_model_risk(G, risk)
+    risk.attrs["map_id"] = street_graph.map_id(G)
+    routing.attach_model_risk(G, risk)                        # right map: works
 
 
 # ---------------------------------------------------------------------------
@@ -414,17 +464,19 @@ def test_run_without_calls_warns_and_still_builds(tmp_path: Path, monkeypatch: p
         street_graph.run(graphs)
 
     assert not config.CALL_COUNTS_MONTHLY.exists()
-    assert graphs[config.TEST_CUTOFF].exists() and graphs[config.DEMO_CUTOFF].exists()
-    counts = pd.read_parquet(config.CRIME_COUNTS_MONTHLY)
+    G = street_graph.load_graph(graphs[config.TEST_CUTOFF])
+    assert G.graph["map_id"] == street_graph.map_id(G)                          # stamp survives GraphML
+    assert street_graph.load_graph(graphs[config.DEMO_CUTOFF]).graph["map_id"] == G.graph["map_id"]
+    counts = street_graph.read_node_table(config.CRIME_COUNTS_MONTHLY, G)       # same map: accepted
     assert counts["n_person_night"].sum() == 1
-    assert config.CRIME_SNAPPED.exists()
+    street_graph.read_node_table(config.CRIME_SNAPPED, G)
 
 
 def test_run_with_calls_stamps_call_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _fake_phase1(tmp_path, monkeypatch, with_calls=True)
     graphs = {config.TEST_CUTOFF: tmp_path / "eval.graphml"}
 
-    street_graph.run(graphs)
+    G = street_graph.run(graphs)
 
-    calls = pd.read_parquet(config.CALL_COUNTS_MONTHLY)
+    calls = street_graph.read_node_table(config.CALL_COUNTS_MONTHLY, G)
     assert calls.set_index("node_id").loc[2, "n_calls_night_citizen"] == 1

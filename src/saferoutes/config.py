@@ -60,6 +60,9 @@ CLEANING_REPORT: Path = RESULTS / "cleaning_report.csv"
 #   one row per (dataset, item): rows in/out, rows dropped per reason, notes
 
 # Phase 2 -> ML, routing, evaluation
+# Every file below with a node_id column (and the Phase 3 files) is stamped with
+# the street map's ID: save with street_graph.save_node_table, read with
+# street_graph.read_node_table (refuses a file made from a different map).
 CRIME_SNAPPED: Path = DATA_PROCESSED / "crime_snapped.parquet"
 #   all CRIME_CLEAN columns + node_id (int), snap_distance_m (float)
 CRIME_COUNTS_MONTHLY: Path = DATA_PROCESSED / "crime_counts_monthly.parquet"
@@ -73,7 +76,7 @@ CALL_COUNTS_MONTHLY: Path = DATA_PROCESSED / "call_counts_monthly.parquet"
 # same in both; only past_crimes and crime_score differ (crimes before the cut-off).
 STREET_GRAPH_EVAL: Path = DATA_PROCESSED / "street_graph_eval.graphml"   # cut-off = TEST_CUTOFF, for Phase 6
 STREET_GRAPH_DEMO: Path = DATA_PROCESSED / "street_graph_demo.graphml"   # cut-off = DEMO_CUTOFF, for the demo
-#   edge attributes: see EDGE_ATTRIBUTES below
+#   edge attributes: see EDGE_ATTRIBUTES below; graph attribute map_id (str)
 
 # Phase 3 -> routing, evaluation, demo
 TRAINING_TABLE: Path = DATA_PROCESSED / "training_table.parquet"
