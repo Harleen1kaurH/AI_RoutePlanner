@@ -68,6 +68,7 @@ CRIME_COUNTS_MONTHLY: Path = DATA_PROCESSED / "crime_counts_monthly.parquet"
 CALL_COUNTS_MONTHLY: Path = DATA_PROCESSED / "call_counts_monthly.parquet"
 #   node_id (int), month (datetime, first day of month),
 #   n_calls_night_citizen, n_calls_night_urgent, n_calls_all (int)
+#   only made if CALLS_CLEAN exists (calls are optional, like in Phase 1)
 # Two copies of the street graph. Lights, isolation and street types are the
 # same in both; only past_crimes and crime_score differ (crimes before the cut-off).
 STREET_GRAPH_EVAL: Path = DATA_PROCESSED / "street_graph_eval.graphml"   # cut-off = TEST_CUTOFF, for Phase 6
@@ -82,7 +83,7 @@ NODE_RISK_DEMO: Path = DATA_PROCESSED / "node_risk_demo.parquet"   # cut-off = D
 #   node_id (int), probability (float 0-1), risk_score (float, 1 = city average)
 MODEL_FILE: Path = DATA_PROCESSED / "risk_model.joblib"
 
-# Edge attributes every street in STREET_GRAPH must carry
+# Edge attributes every street in STREET_GRAPH_EVAL / STREET_GRAPH_DEMO must carry
 EDGE_ATTRIBUTES: tuple[str, ...] = (
     "length",            # metres (from OSMnx)
     "lights_per_100m",   # float

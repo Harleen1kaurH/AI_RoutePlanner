@@ -3,11 +3,12 @@
 Owner: Data person
 
 No machine learning here. Inputs: config.RAW_OSM_GRAPH (from scripts/00_download_osm.py),
-        config.CRIME_CLEAN, config.LIGHTS_CLEAN, config.CALLS_CLEAN (Phase 1)
+        config.CRIME_CLEAN, config.LIGHTS_CLEAN (Phase 1, required),
+        config.CALLS_CLEAN (Phase 1, optional: skipped with a warning if missing)
 
 Output files:
-    config.STREET_GRAPH, config.CRIME_SNAPPED, config.CRIME_COUNTS_MONTHLY,
-    config.CALL_COUNTS_MONTHLY
+    config.STREET_GRAPH_EVAL, config.STREET_GRAPH_DEMO, config.CRIME_SNAPPED,
+    config.CRIME_COUNTS_MONTHLY, config.CALL_COUNTS_MONTHLY (only if calls exist)
 
 Every edge must end up with the attributes listed in config.EDGE_ATTRIBUTES
 (except model_risk_score, which routing.attach_model_risk adds later).
@@ -15,6 +16,7 @@ Every edge must end up with the attributes listed in config.EDGE_ATTRIBUTES
 
 from __future__ import annotations
 
+import warnings
 from datetime import date
 from pathlib import Path
 
@@ -469,8 +471,8 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
     using only crimes before that cut-off, and that copy is saved:
         config.STREET_GRAPH_EVAL   crimes before TEST_CUTOFF (Oct 1, 2025)
         config.STREET_GRAPH_DEMO   crimes before DEMO_CUTOFF (Jan 1, 2026)
-    Also saves config.CRIME_SNAPPED, CRIME_COUNTS_MONTHLY, CALL_COUNTS_MONTHLY,
-    PHASE2_REPORT and PHASE2_DROPPED.
+    Also saves config.CRIME_SNAPPED, CRIME_COUNTS_MONTHLY, CALL_COUNTS_MONTHLY
+    (only if Phase 1 made CALLS_CLEAN), PHASE2_REPORT and PHASE2_DROPPED.
     """
     reports: list[CleaningReport] = []
 
@@ -511,23 +513,33 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
         },
     ))
 
-    #  Calls for service -> nearest intersection
-    calls = _read_phase1_table(config.CALLS_CLEAN)
-    calls_snapped, n_calls_dropped = snap_to_nodes(calls, G)
-    dropped_calls = _dropped_points(calls, calls_snapped, "call_id", "calls for service", G)
-    reports.append(CleaningReport(
-        "calls for service (snapping)", len(calls), len(calls_snapped),
-        dropped={SNAP_DROP_REASON: n_calls_dropped},
-        notes={
-            "median snap distance (m)": round(float(calls_snapped["snap_distance_m"].median())),
-            "intersections with at least one call": int(calls_snapped["node_id"].nunique()),
-        },
-    ))
-
-    # Monthly counts per intersection 
+    # Monthly crime counts per intersection
     crime_counts = monthly_crime_counts(crime_snapped)
     crime_counts.to_parquet(config.CRIME_COUNTS_MONTHLY, index=False)
-    monthly_call_counts(calls_snapped).to_parquet(config.CALL_COUNTS_MONTHLY, index=False)
+
+    # Calls for service -> nearest intersection -> monthly counts. Optional,
+    # like in Phase 1: skipped with a warning if Phase 1 had no calls file.
+    dropped_calls = None
+    if config.CALLS_CLEAN.exists():
+        calls = gpd.read_parquet(config.CALLS_CLEAN)
+        calls_snapped, n_calls_dropped = snap_to_nodes(calls, G)
+        dropped_calls = _dropped_points(calls, calls_snapped, "call_id", "calls for service", G)
+        reports.append(CleaningReport(
+            "calls for service (snapping)", len(calls), len(calls_snapped),
+            dropped={SNAP_DROP_REASON: n_calls_dropped},
+            notes={
+                "median snap distance (m)": round(float(calls_snapped["snap_distance_m"].median())),
+                "intersections with at least one call": int(calls_snapped["node_id"].nunique()),
+            },
+        ))
+        monthly_call_counts(calls_snapped).to_parquet(config.CALL_COUNTS_MONTHLY, index=False)
+    else:
+        # An older call-counts file (if any) is left alone.
+        warnings.warn(
+            f"Skipping calls for service: {config.CALLS_CLEAN} not found "
+            f"(no {config.CALL_COUNTS_MONTHLY.name} is made; Phase 3 must leave out the calls features).",
+            stacklevel=2,
+        )
 
     # Street features that don't depend on the date: added once.
     add_street_type_features(G)
@@ -555,7 +567,8 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
     # Save the report.
     config.PHASE2_REPORT.parent.mkdir(parents=True, exist_ok=True)
     pd.concat([r.to_frame() for r in reports], ignore_index=True).to_csv(config.PHASE2_REPORT, index=False)
-    pd.concat([dropped_crime, dropped_calls], ignore_index=True).to_parquet(config.PHASE2_DROPPED, index=False)
+    dropped = [t for t in (dropped_crime, dropped_calls) if t is not None]
+    pd.concat(dropped, ignore_index=True).to_parquet(config.PHASE2_DROPPED, index=False)
 
     return G
 

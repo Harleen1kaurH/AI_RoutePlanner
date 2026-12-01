@@ -98,13 +98,13 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 
 **What it does:** loads the OpenStreetMap walking network (already cut to the study area in Phase 1), converts it to metres, keeps the largest connected piece, attaches every crime and call to its nearest intersection, counts them per intersection per month, and puts safety numbers on every street. **No machine learning.**
 
-**Input:** `data/raw/osm_walk_raw.graphml` (from `00_download_osm.py`), `crime_clean`, `lights_clean`, `calls_clean`.
+**Input:** `data/raw/osm_walk_raw.graphml` (from `00_download_osm.py`), `crime_clean`, `lights_clean`, and optionally `calls_clean` (skipped with a warning if missing; then no `call_counts_monthly` is made and Phase 3 must leave out the calls features).
 
 **Output** (`data/processed/`):
 
 | File | Contents |
 |---|---|
-| `street_graph.graphml` | Intersections (nodes with x, y) and streets (edges). Every street carries: length, lights_per_100m, longest_dark_gap_m, darkness, street_type, isolated, underpass, past_crimes, crime_score (past_crimes ÷ average over all streets, capped at `CRIME_SCORE_CAP`) |
+| `street_graph_eval.graphml`, `street_graph_demo.graphml` | Two copies, crimes before `TEST_CUTOFF` / `DEMO_CUTOFF` (only `past_crimes` and `crime_score` differ). Intersections (nodes with x, y) and streets (edges). Every street carries: length, lights_per_100m, longest_dark_gap_m, darkness, street_type, isolated, underpass, past_crimes, crime_score (past_crimes ÷ average over all streets, capped at `CRIME_SCORE_CAP`) |
 | `crime_snapped.parquet` | `crime_clean` + `node_id` and `snap_distance_m` |
 | `crime_counts_monthly.parquet` | node_id, month, n_person_night, n_all, n_property, n_mischief, n_theft |
 | `call_counts_monthly.parquet` | node_id, month, n_calls_night_citizen, n_calls_night_urgent, n_calls_all |
@@ -125,7 +125,7 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 
 **What it does:** for every intersection, predicts the chance of at least one night-time crime against the person in the next 3 months. It builds the training table (features from **before** each cut-off date, label from **after** it), trains and compares three models (simple count, logistic regression, gradient boosting), runs health checks, calibrates the probabilities, and saves a risk number for every intersection.
 
-**Input:** `street_graph.graphml`, `crime_counts_monthly`, `call_counts_monthly`, `lights_clean`, `stops_clean`, `venues_clean`.
+**Input:** `street_graph_eval.graphml`, `crime_counts_monthly`, `call_counts_monthly`, `lights_clean`, `stops_clean`, `venues_clean`.
 
 **Output:**
 
@@ -206,10 +206,11 @@ Both crime numbers are made by the same function, `street_graph.street_scores`: 
 | `stops_clean.parquet` | `data_pipeline` | `risk_model` |
 | `calls_clean.parquet` | `data_pipeline` | `street_graph` |
 | `venues_clean.parquet` | `data_pipeline` | `risk_model` |
-| `street_graph.graphml` | `street_graph` | `risk_model`, `routing`, `evaluation`, app |
+| `street_graph_eval.graphml` | `street_graph` | `risk_model`, `routing`, `evaluation` |
+| `street_graph_demo.graphml` | `street_graph` | `routing` (via the app) |
 | `crime_snapped.parquet` | `street_graph` | the app (to show past incidents on the map); available to anyone needing each crime's intersection |
 | `crime_counts_monthly.parquet` | `street_graph` | `risk_model`, `street_graph` (crime numbers on streets) |
-| `call_counts_monthly.parquet` | `street_graph` | `risk_model` |
+| `call_counts_monthly.parquet` | `street_graph` (only if `calls_clean` exists) | `risk_model` |
 | `node_risk_eval.parquet` | `risk_model` | `routing` (via `evaluation`) |
 | `node_risk_demo.parquet` | `risk_model` | `routing` (via the app) |
 

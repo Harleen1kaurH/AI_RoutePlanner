@@ -369,3 +369,62 @@ def test_each_cutoff_counts_only_its_own_crimes() -> None:
 
     assert eval_past == 1.0     # (2 + 0) / 2: November not seen
     assert demo_past == 3.0     # (6 + 0) / 2: November counted
+
+# ---------------------------------------------------------------------------
+# run(): a small map to run Phase 2 on
+# ---------------------------------------------------------------------------
+def _small_map() -> nx.MultiDiGraph:
+    """Three corners in a row, 100 m apart, with two streets."""
+    G = _empty_map()
+    for n in range(3):
+        G.add_node(n, x=X0 + 100 * n, y=Y0, street_count=1 if n != 1 else 2)
+    _add_street(G, 0, 1, 100.0, highway="residential")
+    _add_street(G, 1, 2, 100.0, highway="residential")
+    return G
+
+
+# ---------------------------------------------------------------------------
+# run(): calls for service are optional
+# ---------------------------------------------------------------------------
+def _fake_phase1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_calls: bool) -> None:
+    """Point every Phase 2 path at tmp_path, use _small_map() as the OSM map,
+    and write tiny Phase 1 files (one crime, one light, maybe one call)."""
+    for name in ("CRIME_CLEAN", "LIGHTS_CLEAN", "CALLS_CLEAN", "CRIME_SNAPPED", "CRIME_COUNTS_MONTHLY",
+                 "CALL_COUNTS_MONTHLY", "PHASE2_REPORT", "PHASE2_DROPPED"):
+        monkeypatch.setattr(config, name, tmp_path / f"{name.lower()}.parquet")
+    monkeypatch.setattr(street_graph, "load_osm_walk_graph", lambda: _small_map())
+    monkeypatch.setattr(street_graph, "merge_close_intersections", lambda G, d: (G, 0))
+
+    common = {"neighbourhood": ["Centretown"], "intersection": ["Elgin & Laurier"]}
+    _points([(X0 + 2, Y0)], offence_id=[1], occurred_date=[pd.Timestamp("2025-05-03")],
+            is_person=[True], is_night=[True], offence_group=["person"], **common
+            ).to_parquet(config.CRIME_CLEAN)
+    _points([(X0 + 50, Y0 + 5)], light_id=[1]).to_parquet(config.LIGHTS_CLEAN)
+    if with_calls:
+        _points([(X0 + 198, Y0)], call_id=[7], received_date=[pd.Timestamp("2025-06-01")],
+                initiated_by=["citizen"], is_night=[True], is_urgent=[False], **common
+                ).to_parquet(config.CALLS_CLEAN)
+
+
+def test_run_without_calls_warns_and_still_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_phase1(tmp_path, monkeypatch, with_calls=False)
+    graphs = {config.TEST_CUTOFF: tmp_path / "eval.graphml", config.DEMO_CUTOFF: tmp_path / "demo.graphml"}
+
+    with pytest.warns(UserWarning, match="Skipping calls for service"):
+        street_graph.run(graphs)
+
+    assert not config.CALL_COUNTS_MONTHLY.exists()
+    assert graphs[config.TEST_CUTOFF].exists() and graphs[config.DEMO_CUTOFF].exists()
+    counts = pd.read_parquet(config.CRIME_COUNTS_MONTHLY)
+    assert counts["n_person_night"].sum() == 1
+    assert config.CRIME_SNAPPED.exists()
+
+
+def test_run_with_calls_stamps_call_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_phase1(tmp_path, monkeypatch, with_calls=True)
+    graphs = {config.TEST_CUTOFF: tmp_path / "eval.graphml"}
+
+    street_graph.run(graphs)
+
+    calls = pd.read_parquet(config.CALL_COUNTS_MONTHLY)
+    assert calls.set_index("node_id").loc[2, "n_calls_night_citizen"] == 1

@@ -76,8 +76,8 @@ results/             tables and figures for the report (not in Git)
 | `calls_clean.parquet` | Phase 1 | Phase 2 | call_id, received_date, hour, priority, initiated_by, is_night, is_urgent, neighbourhood, intersection, geometry |
 | `venues_clean.parquet` | Phase 1 | Phase 3 | venue_id, kind, name, opening_hours, geometry |
 | `crime_counts_monthly.parquet` | Phase 2 | Phases 3, 6 | node_id, month, n_person_night, n_all, n_property, n_mischief, n_theft |
-| `call_counts_monthly.parquet` | Phase 2 | Phase 3 | node_id, month, n_calls_night_citizen, n_calls_night_urgent, n_calls_all |
-| `street_graph.graphml` | Phase 2 | Phases 3, 5, 6, 7 | edge attributes in `config.EDGE_ATTRIBUTES` |
+| `call_counts_monthly.parquet` | Phase 2 | Phase 3 | node_id, month, n_calls_night_citizen, n_calls_night_urgent, n_calls_all (only made if `calls_clean` exists) |
+| `street_graph_eval.graphml` / `street_graph_demo.graphml` | Phase 2 | Phases 3, 5, 6, 7 | edge attributes in `config.EDGE_ATTRIBUTES`; crimes before `TEST_CUTOFF` / `DEMO_CUTOFF` |
 | `node_risk_eval.parquet` / `node_risk_demo.parquet` | Phase 3 | Phases 5, 6, 7 | node_id, probability, risk_score |
 
 If you need to change a column name, update `config.py` and this table, and tell the team.
