@@ -181,7 +181,7 @@ Both crime numbers are made by the same function, `street_graph.street_scores`: 
 
 **Output:** `Route` objects in memory (list of intersections, length, cost, number of intersections A* explored). Nothing is saved to disk.
 
-**Main functions:** `attach_model_risk` (puts the ML risk on streets), `nearest_node`, `edge_cost`, `straight_line_heuristic`, `astar` (our own implementation), `dijkstra_cost` (correctness check), `shortest_route`, `safer_route_counts`, `safer_route_model`, `three_routes`, and optional `pareto_routes`.
+**Main functions:** `attach_model_risk` (puts the ML risk on streets; run once per graph, then save to `STREET_GRAPH_EVAL_ML` / `STREET_GRAPH_DEMO_ML`), `nearest_node` (point → start/end intersection: a corner within 15 m, else the nearer end of the nearest street; returns the id and the snap distance; error if > 200 m from every street), `edge_cost`, `straight_line_heuristic`, `astar` (our own implementation; cheapest of parallel streets, loop streets skipped), `dijkstra_cost` (correctness check), `shortest_route`, `safer_route_counts`, `safer_route_model`, `three_routes`, `route_stats` (length, % lit, isolated metres, past-crime exposure) and `compare_to_shortest` (one sentence for the app, e.g. "25% more of the path length is lit (55% -> 80%)"), and optional `pareto_routes`.
 
 **Checked by:** `tests/test_routing.py` (A* must give the same cost as Dijkstra).
 
