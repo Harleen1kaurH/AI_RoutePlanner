@@ -78,7 +78,17 @@ def attach_model_risk(G: nx.MultiDiGraph, node_risk: pd.DataFrame) -> None:
 
     Every intersection in G must have a probability; a missing one raises
     ValueError (predict for all intersections, not only the training ones).
+
+    Load node_risk with street_graph.read_node_table(path, G), which checks
+    the file was made from this map. If it carries a map ID (in .attrs) that
+    differs from G's, this raises ValueError too.
     """
+    file_map = node_risk.attrs.get("map_id")
+    if file_map is not None and file_map != street_graph.map_id(G):
+        raise ValueError(
+            f"node_risk was made from a different street map (map ID {file_map}, "
+            f"this map is {street_graph.map_id(G)}); its node IDs point at the wrong intersections."
+        )
     probability = node_risk.set_index("node_id")["probability"]
     missing = set(G.nodes) - set(probability.index)
     if missing:
