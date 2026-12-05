@@ -280,7 +280,19 @@ STREET_GRAPHS: dict[date, Path] = {
 # Routing (Phase 5)
 # ---------------------------------------------------------------------------
 DEFAULT_WEIGHTS: dict[str, float] = {"crime": 0.5, "dark": 0.5, "isolated": 0.5}
+# NOTE: crime_score now runs 0-25 (see CRIME_SCORE_CAP), so crime 0.5 makes a
+# capped street cost 13.5x its length. Tune "crime" down (start ~0.02-0.05)
+# after the Phase 2 lighting/isolation fixes, so routes stay within MAX_DETOUR_RATIO.
 MAX_DETOUR_RATIO: float = 1.25   # target when tuning weights
+
+# Turning a clicked point into a start/end intersection (routing.nearest_node)
+INTERSECTION_SNAP_M: float = 15.0   # an intersection this close is used directly
+ROUTE_SNAP_MAX_M: float = 200.0     # farther than this from every street = outside the map
+
+# Scored graphs: the Phase 2 graphs plus model_risk_score (routing.attach_model_risk),
+# saved once so routing never has to re-score them.
+STREET_GRAPH_EVAL_ML: Path = DATA_PROCESSED / "street_graph_eval_ml.graphml"   # eval graph + NODE_RISK_EVAL
+STREET_GRAPH_DEMO_ML: Path = DATA_PROCESSED / "street_graph_demo_ml.graphml"   # demo graph + NODE_RISK_DEMO
 
 # ---------------------------------------------------------------------------
 # Evaluation (Phase 6)
