@@ -15,6 +15,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import math
+import weakref
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -167,14 +168,43 @@ def edge_cost(edge: dict[str, float], weights: Weights, risk_source: RiskSource)
 
 
 def straight_line_heuristic(G: nx.MultiDiGraph, node: int, goal: int) -> float:
-    """Straight-line distance in metres from node to goal.
+    """Straight-line distance in metres from node to goal, times
+    heuristic_factor(G) (at most 1).
 
-    Never overestimates, because every metre costs at least 1 (edge_cost is
-    always >= length), so A* still finds the cheapest route. It is also
-    consistent, so A* never has to re-open a finished intersection.
+    Never overestimates, because no street costs less than heuristic_factor
+    times the straight line between its ends (edge_cost is always >= length),
+    so A* still finds the cheapest route. It is also consistent, so A* never
+    has to re-open a finished intersection.
     """
     a, b = G.nodes[node], G.nodes[goal]
-    return math.hypot(b["x"] - a["x"], b["y"] - a["y"])
+    return heuristic_factor(G) * math.hypot(b["x"] - a["x"], b["y"] - a["y"])
+
+
+def heuristic_factor(G: nx.MultiDiGraph) -> float:
+    """The smallest (street length / straight line between its two ends) over
+    every street of G, capped at 1. Computed once per graph and remembered.
+
+    Why: merging close intersections (Phase 2) moves each merged corner to the
+    middle of its group, but streets keep their original length. So a few
+    streets end up slightly SHORTER than the straight line between their moved
+    ends (on the study-area map: 18.6% of streets, by at most about 4 m;
+    smallest ratio about 0.997). Plain straight-line distance could then
+    overestimate by a hair and A* could miss the cheapest route by a few cm.
+    Scaling by this factor makes the guess safe again, and costs almost no speed.
+    Street lengths are assumed not to change after the first call on a graph.
+    """
+    cache, key = _cache(G), "heuristic_factor"
+    if key not in cache:
+        factor = 1.0
+        for u, v, data in G.edges(data=True):
+            if u == v:
+                continue
+            a, b = G.nodes[u], G.nodes[v]
+            straight = math.hypot(b["x"] - a["x"], b["y"] - a["y"])
+            if straight > 0:
+                factor = min(factor, data["length"] / straight)
+        cache[key] = (factor,)
+    return cache[key][0]
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +232,13 @@ def astar(
     came_from: dict = {}                  # intersection -> (previous intersection, street length)
     finished: set = set()
     tie = itertools.count()               # breaks ties so node ids are never compared
-    queue = [(straight_line_heuristic(G, source, target), next(tie), source)]
+    factor = heuristic_factor(G)          # looked up once per search, not once per step
+    gx, gy = G.nodes[target]["x"], G.nodes[target]["y"]
+
+    def guess(n) -> float:                # = straight_line_heuristic(G, n, target)
+        return factor * math.hypot(gx - G.nodes[n]["x"], gy - G.nodes[n]["y"])
+
+    queue = [(guess(source), next(tie), source)]
 
     while queue:
         _, _, node = heapq.heappop(queue)
@@ -220,7 +256,7 @@ def astar(
             if new_cost < best_cost.get(neighbour, math.inf):
                 best_cost[neighbour] = new_cost
                 came_from[neighbour] = (node, edge["length"])
-                estimate = new_cost + straight_line_heuristic(G, neighbour, target)
+                estimate = new_cost + guess(neighbour)
                 heapq.heappush(queue, (estimate, next(tie), neighbour))
 
     raise nx.NetworkXNoPath(f"No route from {source} to {target}.")
@@ -345,25 +381,36 @@ def compare_to_shortest(safer: dict[str, float], shortest: dict[str, float]) -> 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-_INDEXES: dict[tuple[int, str], tuple] = {}   # (id of graph, kind) -> search index, built once
+# Per-graph caches (search indexes, heuristic factor), built once per graph.
+# Keyed by the graph object itself through weak references, so a cache entry
+# disappears with its graph and can never be picked up by a later graph that
+# happens to reuse the same memory address (id).
+_INDEXES: "weakref.WeakKeyDictionary[nx.MultiDiGraph, dict[str, tuple]]" = weakref.WeakKeyDictionary()
+
+
+def _cache(G: nx.MultiDiGraph) -> dict[str, tuple]:
+    """The cache dictionary of graph G."""
+    if G not in _INDEXES:
+        _INDEXES[G] = {}
+    return _INDEXES[G]
 
 
 def _node_index(G: nx.MultiDiGraph) -> tuple[list, cKDTree]:
     """k-d tree over intersection positions, for the nearest-intersection search."""
-    key = (id(G), "nodes")
-    if key not in _INDEXES or len(_INDEXES[key][0]) != G.number_of_nodes():
+    cache, key = _cache(G), "nodes"
+    if key not in cache or len(cache[key][0]) != G.number_of_nodes():
         ids = list(G.nodes)
         xy = np.array([(G.nodes[n]["x"], G.nodes[n]["y"]) for n in ids])
-        _INDEXES[key] = (ids, cKDTree(xy))
-    return _INDEXES[key]
+        cache[key] = (ids, cKDTree(xy))
+    return cache[key]
 
 
 def _edge_index(G: nx.MultiDiGraph) -> tuple[list, list, STRtree]:
     """R-tree over street shapes, for the nearest-street search. Uses each
     street's geometry, or a straight line between its ends if it has none.
     Each street is stored once (u -> v and v -> u are the same street)."""
-    key = (id(G), "edges")
-    if key not in _INDEXES or _INDEXES[key][3] != G.number_of_edges():
+    cache, key = _cache(G), "edges"
+    if key not in cache or cache[key][3] != G.number_of_edges():
         edges, lines, seen = [], [], set()
         for u, v, data in G.edges(data=True):
             if u == v or (v, u) in seen:
@@ -374,8 +421,8 @@ def _edge_index(G: nx.MultiDiGraph) -> tuple[list, list, STRtree]:
                 line = LineString([(G.nodes[u]["x"], G.nodes[u]["y"]), (G.nodes[v]["x"], G.nodes[v]["y"])])
             edges.append((u, v))
             lines.append(line)
-        _INDEXES[key] = (edges, lines, STRtree(lines), G.number_of_edges())
-    edges, lines, tree, _ = _INDEXES[key]
+        cache[key] = (edges, lines, STRtree(lines), G.number_of_edges())
+    edges, lines, tree, _ = cache[key]
     return edges, lines, tree
 
 

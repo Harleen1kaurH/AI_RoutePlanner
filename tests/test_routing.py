@@ -166,3 +166,15 @@ def test_route_stats_and_sentence(tiny_map: nx.MultiDiGraph) -> None:
     # a route that is less lit says "less", never "-5% more"
     worse = dict(safer, pct_lit=-5.0 + shortest["pct_lit"])
     assert routing.compare_to_shortest(worse, shortest).startswith("5% less of the path length is lit")
+
+
+def test_heuristic_stays_safe_when_a_street_is_shorter_than_its_straight_line(tiny_map: nx.MultiDiGraph) -> None:
+    # After merging corners, a street can be a little shorter than the straight
+    # line between its (moved) ends. A* must still match Dijkstra.
+    for u, v in [("A", "B"), ("B", "A")]:
+        tiny_map.edges[u, v, 0]["length"] = 95.0                   # straight line is 100 m
+    assert routing.heuristic_factor(tiny_map) == pytest.approx(0.95)
+    assert routing.straight_line_heuristic(tiny_map, "A", "D") == pytest.approx(190)
+    for risk_source in ("none", "counts", "model"):
+        route = routing.astar(tiny_map, "A", "D", W, risk_source)
+        assert route.cost == pytest.approx(routing.dijkstra_cost(tiny_map, "A", "D", W, risk_source))
