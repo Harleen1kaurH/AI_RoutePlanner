@@ -407,6 +407,31 @@ PRESET_WEIGHTS: dict[tuple[str, str], dict[str, float]] = {
     ("best_lit", "model"): {"crime": 0.05, "dark": 3.0, "isolated": 1.0},
 }
 
+# Which crime source the user paths use (decided by the team after
+# scripts/compare_presets.py; both presets use the same source).
+# Rule, fixed BEFORE the comparison is run, on the Phase 6 trips (seed
+# RANDOM_SEED) with the real test-period crimes, for "fewest_incidents":
+#   1. crimes passed, ML minus counts, paired bootstrap (BOOTSTRAP_RESAMPLES,
+#      SOURCE_DECISION_CONFIDENCE): range entirely below 0 -> "model" wins;
+#      entirely above 0 -> "counts" wins; includes 0 -> "counts" (simpler, no ML needed)
+#   2. the winner's mean extra length must be <= (MAX_DETOUR_RATIO - 1) x 100 %;
+#      if not, the other source if it is; if neither, re-tune with smaller weights
+SOURCE_DECISION_CONFIDENCE: float = 0.95
+# Team decision (Dec 6): "model". The comparison found no clear difference in
+# real crimes at route corners (ML 22, counts 20, of 85 on the shortest routes),
+# so the rule above said "counts"; the team chose the ML risk as the better
+# predictor (Phase 3). If the ML scores are missing, user_routes falls back to
+# "counts" with a warning.
+USER_CRIME_SOURCE: str = "model"
+USER_PATH_LABELS: dict[str, str] = {
+    "shortest": "Shortest",
+    "fewest_incidents": "Fewest past incidents",
+    "best_lit": "Best lit",
+}
+PRESET_RESULTS: Path = RESULTS / "preset_results.csv"     # one row per (trip, path)
+PRESET_SUMMARY: Path = RESULTS / "preset_summary.csv"     # averages per path
+PRESET_DECISION: Path = RESULTS / "preset_decision.csv"   # the crime-source rule, applied
+
 # Turning a clicked point into a start/end intersection (routing.nearest_node)
 INTERSECTION_SNAP_M: float = 15.0   # an intersection this close is used directly
 ROUTE_SNAP_MAX_M: float = 200.0     # farther than this from every street = outside the map

@@ -271,3 +271,119 @@ def check_astar_matches_dijkstra(
             rows.append({"trip_id": trip.trip_id, "risk_source": name, "astar_cost": astar,
                          "dijkstra_cost": dijkstra, "match": math.isclose(astar, dijkstra, rel_tol=1e-9)})
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# User presets: shortest, fewest past incidents, best lit (both crime sources)
+# ---------------------------------------------------------------------------
+PRESET_PATHS: tuple[tuple[str, str, str], ...] = (
+    # (path name, preset, crime source); "shortest" has no preset
+    ("shortest", "", "none"),
+    ("fewest_incidents/counts", "fewest_incidents", "counts"),
+    ("fewest_incidents/model", "fewest_incidents", "model"),
+    ("best_lit/counts", "best_lit", "counts"),
+    ("best_lit/model", "best_lit", "model"),
+)
+
+
+def evaluate_presets(
+    G: nx.MultiDiGraph,
+    trips: list[Trip],
+    test_crimes: gpd.GeoDataFrame,
+) -> pd.DataFrame:
+    """Build every path in PRESET_PATHS for every trip and measure it, with the
+    frozen weights in config.PRESET_WEIGHTS.
+
+    Returns one row per (trip, path): trip_id, path, preset, crime_source,
+    length_m, extra_pct, crimes_passed, pct_lit, isolated_m.
+    G must already have model_risk_score (routing.attach_model_risk).
+    """
+    index = STRtree(test_crimes.geometry.values)
+    rows = []
+    for trip in trips:
+        shortest_len = None
+        for path, preset, crime_source in PRESET_PATHS:
+            if preset:
+                weights = routing.preset_weights(preset, crime_source)
+                route = routing.astar(G, trip.source, trip.target, weights, crime_source)
+            else:
+                weights = Weights()
+                route = routing.shortest_route(G, trip.source, trip.target)
+            m = route_measures(G, route, test_crimes, weights=weights, crime_index=index)
+            if shortest_len is None:
+                shortest_len = m["length_m"]
+            extra = 100 * (m["length_m"] / shortest_len - 1) if shortest_len > 0 else 0.0
+            rows.append({"trip_id": trip.trip_id, "path": path, "preset": preset or "shortest",
+                         "crime_source": crime_source, **m, "extra_pct": extra})
+    columns = ["trip_id", "path", "preset", "crime_source", "length_m", "extra_pct",
+               "crimes_passed", "pct_lit", "isolated_m"]
+    return pd.DataFrame(rows)[columns]
+
+
+def summarize_presets(results: pd.DataFrame) -> pd.DataFrame:
+    """Averages per path (same measures as summarize), in PRESET_PATHS order."""
+    grouped = results.groupby("path")
+    summary = pd.DataFrame({
+        "trips": grouped.size(),
+        "mean_length_m": grouped["length_m"].mean(),
+        "mean_extra_pct": grouped["extra_pct"].mean(),
+        "median_extra_pct": grouped["extra_pct"].median(),
+        "share_within_detour": grouped["extra_pct"].apply(
+            lambda e: float((e <= 100 * (config.MAX_DETOUR_RATIO - 1)).mean())),
+        "total_crimes_passed": grouped["crimes_passed"].sum(),
+        "crimes_per_km": grouped["crimes_passed"].sum() / (grouped["length_m"].sum() / 1000),
+        "mean_pct_lit": grouped["pct_lit"].mean(),
+        "mean_isolated_m": grouped["isolated_m"].mean(),
+    })
+    order = [p for p, _, _ in PRESET_PATHS if p in summary.index]
+    return summary.loc[order].reset_index()
+
+
+def decide_crime_source(
+    results: pd.DataFrame,
+    preset: str = "fewest_incidents",
+    resamples: int = config.BOOTSTRAP_RESAMPLES,
+    confidence: float = config.SOURCE_DECISION_CONFIDENCE,
+    seed: int = config.RANDOM_SEED,
+) -> dict[str, object]:
+    """Apply the crime-source rule (config, next to USER_CRIME_SOURCE) to one preset.
+
+    1. Crimes passed, ML minus counts, per trip; paired bootstrap of the total.
+       Range entirely below 0 -> "model"; entirely above 0 -> "counts";
+       includes 0 -> "counts" (equally good, simpler).
+    2. The winner's mean extra length must be within MAX_DETOUR_RATIO; if not,
+       the other source if it is; if neither, "none" (re-tune).
+    """
+    rows = results[results["preset"] == preset]
+    wide = rows.pivot(index="trip_id", columns="crime_source", values=["crimes_passed", "extra_pct"])
+    diff = (wide[("crimes_passed", "model")] - wide[("crimes_passed", "counts")]).to_numpy()
+    rng = np.random.default_rng(seed)
+    boot = diff[rng.integers(0, len(diff), size=(resamples, len(diff)))].sum(axis=1)
+    tail = (1 - confidence) / 2
+    low, high = (float(q) for q in np.quantile(boot, [tail, 1 - tail]))
+    if high < 0:
+        by_crime, reason = "model", "ML passes clearly fewer real crimes"
+    elif low > 0:
+        by_crime, reason = "counts", "counts passes clearly fewer real crimes"
+    else:
+        by_crime, reason = "counts", "no clear difference in real crimes, so the simpler counts"
+
+    limit = 100 * (config.MAX_DETOUR_RATIO - 1)
+    extra = {src: float(wide[("extra_pct", src)].mean()) for src in ("counts", "model")}
+    other = "model" if by_crime == "counts" else "counts"
+    if extra[by_crime] <= limit:
+        chosen = by_crime
+    elif extra[other] <= limit:
+        chosen, reason = other, reason + f"; but {by_crime} is over the {limit:.0f}% detour limit, so {other}"
+    else:
+        chosen, reason = "none", reason + f"; both over the {limit:.0f}% detour limit: re-tune with smaller weights"
+
+    return {
+        "preset": preset, "trips": len(diff),
+        "crimes_counts": int(wide[("crimes_passed", "counts")].sum()),
+        "crimes_model": int(wide[("crimes_passed", "model")].sum()),
+        "difference_model_minus_counts": int(diff.sum()),
+        "difference_low": low, "difference_high": high,
+        "mean_extra_pct_counts": extra["counts"], "mean_extra_pct_model": extra["model"],
+        "chosen_source": chosen, "reason": reason,
+    }

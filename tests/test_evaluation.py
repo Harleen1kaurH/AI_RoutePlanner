@@ -122,3 +122,52 @@ def test_decision_gate() -> None:
 def test_astar_matches_dijkstra_on_every_route(tiny_map: nx.MultiDiGraph) -> None:
     check = evaluation.check_astar_matches_dijkstra(tiny_map, [Trip(0, "A", "D"), Trip(1, "B", "C")], W)
     assert len(check) == 6 and check["match"].all()
+
+
+# ---------------------------------------------------------------------------
+# User presets
+# ---------------------------------------------------------------------------
+def _preset_results(counts: list[int], model: list[int], extra_c: float = 5.0, extra_m: float = 5.0) -> pd.DataFrame:
+    rows = []
+    for t, (c, m) in enumerate(zip(counts, model)):
+        rows += [{"trip_id": t, "preset": "fewest_incidents", "crime_source": "counts",
+                  "crimes_passed": c, "extra_pct": extra_c},
+                 {"trip_id": t, "preset": "fewest_incidents", "crime_source": "model",
+                  "crimes_passed": m, "extra_pct": extra_m}]
+    return pd.DataFrame(rows)
+
+
+def test_decide_crime_source_model_clearly_better() -> None:
+    d = evaluation.decide_crime_source(_preset_results([2] * 100, [1] * 100))
+    assert d["chosen_source"] == "model" and d["difference_high"] < 0
+
+
+def test_decide_crime_source_counts_clearly_better() -> None:
+    d = evaluation.decide_crime_source(_preset_results([1] * 100, [2] * 100))
+    assert d["chosen_source"] == "counts" and d["difference_low"] > 0
+
+
+def test_decide_crime_source_no_clear_difference_picks_counts() -> None:
+    d = evaluation.decide_crime_source(_preset_results([0] * 98 + [1, 1], [0] * 98 + [1, 0]))
+    assert d["chosen_source"] == "counts" and "no clear difference" in d["reason"]
+
+
+def test_decide_crime_source_detour_limit_falls_back() -> None:
+    d = evaluation.decide_crime_source(_preset_results([2] * 100, [1] * 100, extra_c=5.0, extra_m=30.0))
+    assert d["chosen_source"] == "counts" and "detour limit" in d["reason"]
+    d = evaluation.decide_crime_source(_preset_results([2] * 100, [1] * 100, extra_c=30.0, extra_m=30.0))
+    assert d["chosen_source"] == "none"
+
+
+def test_evaluate_presets_builds_every_path(tiny_map: nx.MultiDiGraph, monkeypatch: pytest.MonkeyPatch) -> None:
+    weights = {(p, s): {"crime": 0.5, "dark": 0.0, "isolated": 0.0}
+               for p in ("fewest_incidents", "best_lit") for s in ("counts", "model")}
+    monkeypatch.setattr(config, "PRESET_WEIGHTS", weights)
+    crimes = _crimes([("2025-11-01", True, True, 100, 5)])          # on the top (shortest) route
+    results = evaluation.evaluate_presets(tiny_map, [Trip(0, "A", "D")], crimes)
+    assert list(results["path"]) == [p for p, _, _ in evaluation.PRESET_PATHS]
+    by_path = results.set_index("path")
+    assert by_path.loc["shortest", "crimes_passed"] == 1
+    assert by_path.loc["fewest_incidents/counts", "crimes_passed"] == 0
+    summary = evaluation.summarize_presets(results)
+    assert list(summary["path"])[0] == "shortest"
