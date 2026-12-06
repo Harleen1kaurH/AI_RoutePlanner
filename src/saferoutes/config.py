@@ -90,6 +90,7 @@ MODEL_FILE: Path = DATA_PROCESSED / "risk_model.joblib"
 #   {"eval": RiskModel, "demo": RiskModel}: see risk_model.RiskModel
 
 WEIGHT_TUNING: Path = RESULTS / "weight_tuning.csv"   # one row per weight combination tried (Phase 5)
+PRESET_TUNING: Path = RESULTS / "preset_tuning.csv"   # one row per (preset, crime source, combination) tried
 
 # Phase 3 results (for the report)
 EXPERIMENT_LOG: Path = RESULTS / "experiment_log.csv"          # one row per model run
@@ -367,6 +368,44 @@ TUNING_GRID: dict[str, tuple[float, ...]] = {
 # (The first grid stopped at 0.1 / 1.0 / 1.0 and its winner was that top
 # corner, still inside the detour limit, so the grid was widened upward.)
 TUNING_MIN_SHARE_WITHIN_DETOUR: float = 0.9   # both routes: >= 90% of trips within MAX_DETOUR_RATIO
+
+# Three paths for users (routing.user_routes): shortest, fewest past incidents,
+# best lit. Each preset's weights are picked by scripts/tune_presets.py on the
+# same practice trips (TUNING_SEED), once with each crime source ("counts" =
+# crime_score, "model" = model_risk_score), then frozen in PRESET_WEIGHTS.
+#   fewest_incidents: crime only; pick the crime weight that avoids the most
+#                     PAST crimes (past_crime_cut)
+#   best_lit:         light + isolation, a little crime (at least 0.05, so it
+#                     always avoids some past crime); pick the biggest average
+#                     of dark_cut and isolated_cut
+# Both: the route must keep >= TUNING_MIN_SHARE_WITHIN_DETOUR of trips within
+# MAX_DETOUR_RATIO. Ties go to the smaller weights.
+PRESET_GRIDS: dict[str, dict[str, tuple[float, ...]]] = {
+    "fewest_incidents": {"crime": (0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 3.0, 5.0),
+                         "dark": (0.0,), "isolated": (0.0,)},
+    "best_lit": {"crime": (0.05, 0.1),      # never 0: best lit stays "kinda safe" too
+                 "dark": (0.5, 1.0, 2.0, 3.0), "isolated": (0.5, 1.0, 2.0, 3.0)},
+}
+PRESET_GOALS: dict[str, tuple[str, ...]] = {          # which cuts each preset maximises
+    "fewest_incidents": ("past_crime_cut",),
+    "best_lit": ("dark_cut", "isolated_cut"),
+}
+
+# Chosen by scripts/tune_presets.py (practice trips only; results/preset_tuning.csv).
+# FROZEN before the comparison on the Phase 6 trips: do not change after it.
+#   (preset, crime source) -> {"crime", "dark", "isolated"}
+# Practice-trip numbers (share of trips within 25%, median extra, cuts vs shortest):
+#   fewest_incidents/counts: 90%, +3.0%, past crimes -95%
+#   fewest_incidents/model:  96%, +3.4%, past crimes -85% (ML risk is spread over
+#                            more streets, so a weaker weight already steers hard)
+#   best_lit/counts:         91%, +4.3%, unlit -43%, isolated -80%, past crimes -59%
+#   best_lit/model:          91%, +4.3%, unlit -46%, isolated -74%, past crimes -54%
+PRESET_WEIGHTS: dict[tuple[str, str], dict[str, float]] = {
+    ("fewest_incidents", "counts"): {"crime": 1.0, "dark": 0.0, "isolated": 0.0},
+    ("fewest_incidents", "model"): {"crime": 0.5, "dark": 0.0, "isolated": 0.0},
+    ("best_lit", "counts"): {"crime": 0.05, "dark": 2.0, "isolated": 2.0},
+    ("best_lit", "model"): {"crime": 0.05, "dark": 3.0, "isolated": 1.0},
+}
 
 # Turning a clicked point into a start/end intersection (routing.nearest_node)
 INTERSECTION_SNAP_M: float = 15.0   # an intersection this close is used directly
