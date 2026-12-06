@@ -15,6 +15,7 @@ from __future__ import annotations
 import heapq
 import itertools
 import math
+import warnings
 import weakref
 from dataclasses import dataclass, field
 from typing import Literal
@@ -318,6 +319,104 @@ def three_routes(
     }
 
 
+def preset_weights(preset: str, source: RiskSource) -> Weights:
+    """The frozen weights of a user preset ("fewest_incidents" or "best_lit")
+    for one crime source ("counts" or "model"), from config.PRESET_WEIGHTS."""
+    try:
+        return Weights(**config.PRESET_WEIGHTS[(preset, source)])
+    except KeyError:
+        raise ValueError(f"No preset weights for ({preset!r}, {source!r}); "
+                         f"known: {sorted(config.PRESET_WEIGHTS)}") from None
+
+
+def preset_route(
+    G: nx.MultiDiGraph, source: int, target: int, preset: str, crime_source: RiskSource
+) -> Route:
+    """One user preset's route: A* with that preset's frozen weights and the
+    given crime source ("counts" uses crime_score, "model" model_risk_score)."""
+    if crime_source == "model" and not has_model_scores(G):
+        raise ValueError("No model_risk_score on the streets: run routing.attach_model_risk(G, node_risk) first.")
+    return astar(G, source, target, preset_weights(preset, crime_source), crime_source)
+
+
+def has_model_scores(G: nx.MultiDiGraph) -> bool:
+    """True if attach_model_risk has put model_risk_score on the streets."""
+    first_edge = next(iter(G.edges(data=True)), (None, None, {}))[2]
+    return "model_risk_score" in first_edge
+
+
+def user_routes(
+    G: nx.MultiDiGraph,
+    source: int,
+    target: int,
+    crime_source: RiskSource = config.USER_CRIME_SOURCE,
+) -> dict[str, Route]:
+    """The three paths users get: "shortest", "fewest_incidents", "best_lit"
+    (labels in config.USER_PATH_LABELS), with the frozen preset weights.
+
+    crime_source is config.USER_CRIME_SOURCE by default ("model"). If it is
+    "model" but the graph has no model_risk_score (ML files missing or not
+    attached), it falls back to "counts" with a warning instead of failing.
+    Each Route's risk_source says which crime source it really used.
+    """
+    if crime_source == "model" and not has_model_scores(G):
+        warnings.warn("No ML scores on this graph (run attach_model_risk with node_risk_*.parquet): "
+                      "using past counts for the user paths.", stacklevel=2)
+        crime_source = "counts"
+    return {
+        "shortest": shortest_route(G, source, target),
+        "fewest_incidents": preset_route(G, source, target, "fewest_incidents", crime_source),
+        "best_lit": preset_route(G, source, target, "best_lit", crime_source),
+    }
+
+
+def describe_user_routes(G: nx.MultiDiGraph, routes: dict[str, Route]) -> dict[str, dict[str, object]]:
+    """Stats and one sentence per user path, for the app.
+
+    Returns {path: {"label", "stats" (route_stats), "sentence"}}. The shortest
+    path's sentence gives its length; the others compare with the shortest
+    (compare_to_shortest).
+    """
+    stats = {}
+    for name, route in routes.items():
+        weights = Weights() if name == "shortest" else preset_weights(name, route.risk_source)
+        stats[name] = route_stats(G, route, weights)
+    out = {}
+    for name in routes:
+        if name == "shortest":
+            sentence = f"Shortest: {stats[name]['length_m']:.0f} m, {stats[name]['pct_lit']:.0f}% of the path lit."
+        else:
+            sentence = compare_to_shortest(stats[name], stats["shortest"])
+        out[name] = {"label": config.USER_PATH_LABELS[name], "stats": stats[name], "sentence": sentence}
+    return out
+
+
+def add_incident(G: nx.MultiDiGraph, node: int, count: int = 1) -> int:
+    """Record `count` new incidents at one corner (the demo's "add incident"
+    button), so every path re-routes around it right away. Edits G in place.
+
+    Every street touching the corner gets the same rise in BOTH crime numbers:
+        past_crimes  += count / 2          (a street's number is the average of its two ends)
+        crime_score  += (count / 2) / city average   (G.graph["crime_score_average"]), capped
+        model_risk_score rises by the same amount, capped, so the ML paths react too
+        (the model itself is not re-run; this is the same "one more incident here"
+        on the same scale).
+    Returns the number of streets changed.
+    """
+    average = float(G.graph.get("crime_score_average") or 1.0)
+    rise = (count / 2) / average
+    changed = 0
+    streets = list(G.out_edges(node, keys=True)) + list(G.in_edges(node, keys=True))
+    for u, v, k in set(streets):
+        data = G.edges[u, v, k]
+        data["past_crimes"] = data.get("past_crimes", 0.0) + count / 2
+        data["crime_score"] = min(data.get("crime_score", 0.0) + rise, config.CRIME_SCORE_CAP)
+        if "model_risk_score" in data:
+            data["model_risk_score"] = min(data["model_risk_score"] + rise, config.CRIME_SCORE_CAP)
+        changed += 1
+    return changed
+
+
 # ---------------------------------------------------------------------------
 # Describing a route (the app and the evaluation use the same numbers)
 # ---------------------------------------------------------------------------
@@ -361,7 +460,7 @@ def compare_to_shortest(safer: dict[str, float], shortest: dict[str, float]) -> 
     (55% -> 80% lit = "25% more of the path length is lit (55% -> 80%)").
     Distance is % longer. Wording avoids calling places "dangerous".
     Example: "25% more of the path length is lit (55% -> 80%), 400 m less isolated,
-              4.0 fewer past incidents nearby, for 12% more walking (+250 m)."
+              4 fewer past incidents at corners on the way, for 12% more walking (+250 m)."
     """
     if not shortest["length_m"]:
         return "Start and end are the same place."
@@ -369,12 +468,14 @@ def compare_to_shortest(safer: dict[str, float], shortest: dict[str, float]) -> 
     extra_pct = 100.0 * extra_m / shortest["length_m"]
     lit_change = safer["pct_lit"] - shortest["pct_lit"]
     more_or_less = "more" if lit_change >= 0 else "less"
+    isolated_change = shortest["isolated_m"] - safer["isolated_m"]
+    incident_change = shortest["past_crimes"] - safer["past_crimes"]
     return (
         f"{abs(lit_change):.0f}% {more_or_less} of the path length is lit "
         f"({shortest['pct_lit']:.0f}% -> {safer['pct_lit']:.0f}%), "
-        f"{shortest['isolated_m'] - safer['isolated_m']:.0f} m less isolated, "
-        f"{shortest['past_crimes'] - safer['past_crimes']:.1f} fewer past incidents nearby, "
-        f"for {extra_pct:.0f}% more walking ({extra_m:+.0f} m)."
+        f"{abs(isolated_change):.0f} m {'less' if isolated_change >= 0 else 'more'} isolated, "
+        f"{abs(incident_change):.0f} {'fewer' if incident_change >= 0 else 'more'} past incidents at corners on the way, "
+        f"for {extra_pct:.0f}% {'more' if extra_m >= 0 else 'less'} walking ({extra_m:+.0f} m)."
     )
 
 

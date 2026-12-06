@@ -109,3 +109,36 @@ def test_tuning_table_on_a_small_map(grid_map: nx.MultiDiGraph) -> None:
     assert no_penalty["safety_gain"].tolist() == pytest.approx([0.0, 0.0])   # same as shortest
     strong = table[table["w_crime"] == 0.5]
     assert (strong["past_crime_cut"] > 0).all()                         # avoids the hot column
+
+
+def _preset_row(c, d, i, route, within, dark, iso, past):
+    return {"w_crime": c, "w_dark": d, "w_isolated": i, "route": route, "within_detour": within,
+            "median_extra_pct": 5.0, "dark_cut": dark, "isolated_cut": iso, "past_crime_cut": past,
+            "safety_gain": (dark + iso + past) / 3}
+
+
+def test_pick_preset_fewest_incidents_uses_past_crimes_only() -> None:
+    table = pd.DataFrame([
+        _preset_row(5.0, 0, 0, "counts", 0.70, 0.0, 0.0, 0.90),   # too many long detours
+        _preset_row(2.0, 0, 0, "counts", 0.91, 0.0, 0.0, 0.80),   # best that passes -> chosen
+        _preset_row(1.0, 0, 0, "counts", 0.95, 0.9, 0.9, 0.70),   # better light, but ignored
+        _preset_row(1.0, 0, 0, "model", 0.95, 0.0, 0.0, 0.75),    # other source, not looked at
+    ])
+    chosen, ranked = tuning.pick_preset(table, "fewest_incidents", "counts", min_share=0.9)
+    assert chosen == Weights(crime=2.0, dark=0.0, isolated=0.0)
+    assert set(ranked["route"]) == {"counts"} and ranked["chosen"].sum() == 1
+
+
+def test_pick_preset_best_lit_uses_dark_and_isolation() -> None:
+    table = pd.DataFrame([
+        _preset_row(0.05, 2.0, 2.0, "model", 0.92, 0.80, 0.90, 0.0),   # best light+isolation -> chosen
+        _preset_row(0.1, 1.0, 1.0, "model", 0.95, 0.60, 0.70, 0.9),    # more crime avoided, ignored
+    ])
+    chosen, _ = tuning.pick_preset(table, "best_lit", "model", min_share=0.9)
+    assert chosen == Weights(crime=0.05, dark=2.0, isolated=2.0)
+
+
+def test_pick_preset_none_pass() -> None:
+    table = pd.DataFrame([_preset_row(5.0, 0, 0, "counts", 0.5, 0, 0, 0.9)])
+    with pytest.raises(ValueError, match="detour"):
+        tuning.pick_preset(table, "fewest_incidents", "counts", min_share=0.9)

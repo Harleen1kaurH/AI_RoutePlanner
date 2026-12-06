@@ -162,7 +162,11 @@ def test_route_stats_and_sentence(tiny_map: nx.MultiDiGraph) -> None:
     assert safer_route.stats is safer
     sentence = routing.compare_to_shortest(safer, shortest)
     assert sentence == ("100% more of the path length is lit (0% -> 100%), 100 m less isolated, "
-                        "4.0 fewer past incidents nearby, for 17% more walking (+34 m).")
+                        "4 fewer past incidents at corners on the way, for 17% more walking (+34 m).")
+    # the other direction reads naturally too, never "-637 m less"
+    worse_iso = dict(safer, isolated_m=shortest["isolated_m"] + 637, past_crimes=shortest["past_crimes"] + 2)
+    text = routing.compare_to_shortest(worse_iso, shortest)
+    assert "637 m more isolated" in text and "2 more past incidents" in text
     # a route that is less lit says "less", never "-5% more"
     worse = dict(safer, pct_lit=-5.0 + shortest["pct_lit"])
     assert routing.compare_to_shortest(worse, shortest).startswith("5% less of the path length is lit")
@@ -178,3 +182,44 @@ def test_heuristic_stays_safe_when_a_street_is_shorter_than_its_straight_line(ti
     for risk_source in ("none", "counts", "model"):
         route = routing.astar(tiny_map, "A", "D", W, risk_source)
         assert route.cost == pytest.approx(routing.dijkstra_cost(tiny_map, "A", "D", W, risk_source))
+
+
+def test_preset_weights_and_route(tiny_map: nx.MultiDiGraph) -> None:
+    w = routing.preset_weights("fewest_incidents", "counts")
+    assert w.dark == 0 and w.isolated == 0 and w.crime > 0
+    assert routing.preset_route(tiny_map, "A", "D", "fewest_incidents", "counts").nodes == ["A", "C", "D"]
+    with pytest.raises(ValueError):
+        routing.preset_weights("nonsense", "counts")
+
+
+def test_user_routes_three_paths(tiny_map: nx.MultiDiGraph) -> None:
+    routes = routing.user_routes(tiny_map, "A", "D", crime_source="model")
+    assert list(routes) == ["shortest", "fewest_incidents", "best_lit"]
+    assert routes["shortest"].nodes == ["A", "B", "D"]
+    assert routes["fewest_incidents"].nodes == ["A", "C", "D"]          # avoids the risky top
+    assert routes["fewest_incidents"].risk_source == "model"
+    described = routing.describe_user_routes(tiny_map, routes)
+    assert described["fewest_incidents"]["label"] == "Fewest past incidents"
+    assert described["shortest"]["sentence"].startswith("Shortest: 200 m")
+    assert "more walking" in described["best_lit"]["sentence"]
+
+
+def test_user_routes_falls_back_to_counts_without_ml(tiny_map: nx.MultiDiGraph) -> None:
+    for _, _, data in tiny_map.edges(data=True):
+        del data["model_risk_score"]
+    with pytest.warns(UserWarning, match="past counts"):
+        routes = routing.user_routes(tiny_map, "A", "D", crime_source="model")
+    assert routes["fewest_incidents"].risk_source == "counts"
+
+
+def test_add_incident_reroutes(tiny_map: nx.MultiDiGraph) -> None:
+    tiny_map.graph["crime_score_average"] = 1.0
+    for _, _, data in tiny_map.edges(data=True):                        # make the top safe again
+        data["crime_score"] = data["model_risk_score"] = 0.0
+        data["isolated"] = 0
+    assert routing.user_routes(tiny_map, "A", "D")["fewest_incidents"].nodes == ["A", "B", "D"]
+    changed = routing.add_incident(tiny_map, "B", count=10)               # 10 incidents at corner B
+    assert changed == 4                                                   # A-B, B-A, B-D, D-B
+    assert tiny_map.edges["A", "B", 0]["crime_score"] == pytest.approx(5.0)
+    assert tiny_map.edges["A", "B", 0]["model_risk_score"] == pytest.approx(5.0)
+    assert routing.user_routes(tiny_map, "A", "D")["fewest_incidents"].nodes == ["A", "C", "D"]

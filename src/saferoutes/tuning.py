@@ -177,3 +177,67 @@ def run() -> tuple[Weights, pd.DataFrame]:
                          on=["w_crime", "w_dark", "w_isolated"])
     detail.to_csv(config.WEIGHT_TUNING, index=False)
     return chosen, ranked
+
+
+# ---------------------------------------------------------------------------
+# Presets for the three user paths (fewest past incidents, best lit)
+# ---------------------------------------------------------------------------
+def pick_preset(
+    table: pd.DataFrame,
+    preset: str,
+    source: routing.RiskSource,
+    min_share: float = config.TUNING_MIN_SHARE_WITHIN_DETOUR,
+) -> tuple[Weights, pd.DataFrame]:
+    """Pick one preset's weights for one crime source from a tuning_table result
+    made with config.PRESET_GRIDS[preset].
+
+    Rule (config.PRESET_GOALS): among combinations where this route keeps at
+    least min_share of trips within config.MAX_DETOUR_RATIO, the one with the
+    biggest average of the preset's goal cuts wins; ties go to smaller weights.
+    Returns (chosen Weights, this source's rows ranked best first, with
+    'goal_score', 'passes' and 'chosen'). Raises ValueError if none passes.
+    """
+    keys = ["w_crime", "w_dark", "w_isolated"]
+    rows = table[table["route"] == source].copy()
+    rows["goal_score"] = rows[list(config.PRESET_GOALS[preset])].mean(axis=1)
+    rows["passes"] = rows["within_detour"] >= min_share
+    rows["weight_sum"] = rows[keys].sum(axis=1)
+    ranked = rows.sort_values(["passes", "goal_score", "weight_sum"],
+                              ascending=[False, False, True]).reset_index(drop=True)
+    if ranked.empty or not ranked.loc[0, "passes"]:
+        raise ValueError(f"No {preset} combination keeps the {source} route within the detour "
+                         f"limit on {min_share:.0%} of trips: try smaller weights.")
+    ranked["chosen"] = False
+    ranked.loc[0, "chosen"] = True
+    best = ranked.loc[0]
+    chosen = Weights(crime=float(best["w_crime"]), dark=float(best["w_dark"]),
+                     isolated=float(best["w_isolated"]))
+    return chosen, ranked.drop(columns="weight_sum").assign(preset=preset)
+
+
+def run_presets() -> tuple[dict[tuple[str, str], Weights], pd.DataFrame]:
+    """Tune every preset in config.PRESET_GRIDS, for both crime sources, on the
+    practice trips. Saves config.PRESET_TUNING.
+
+    Returns ({(preset, source): chosen Weights}, every row tried, ranked)."""
+    start = time.time()
+    G = street_graph.load_graph(config.STREET_GRAPH_EVAL)
+    routing.attach_model_risk(G, street_graph.read_node_table(config.NODE_RISK_EVAL, G))
+    trips = practice_trips(G)
+    print(f"Map: {G.number_of_nodes():,} intersections; {len(trips)} practice trips "
+          f"(seed {config.TUNING_SEED}, no overlap with Phase 6) ({time.time() - start:.0f}s)", flush=True)
+
+    chosen: dict[tuple[str, str], Weights] = {}
+    tables = []
+    for preset, grid in config.PRESET_GRIDS.items():
+        combos = weight_grid(grid)
+        print(f"{preset}: {len(combos)} combinations x 2 crime sources", flush=True)
+        table = tuning_table(G, trips, combos)
+        for source in SAFER_ROUTES:
+            chosen[(preset, source)], ranked = pick_preset(table, preset, source)
+            tables.append(ranked)
+
+    everything = pd.concat(tables, ignore_index=True)
+    config.PRESET_TUNING.parent.mkdir(parents=True, exist_ok=True)
+    everything.to_csv(config.PRESET_TUNING, index=False)
+    return chosen, everything
