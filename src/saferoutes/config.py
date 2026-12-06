@@ -89,6 +89,8 @@ NODE_RISK_DEMO: Path = DATA_PROCESSED / "node_risk_demo.parquet"   # cut-off = D
 MODEL_FILE: Path = DATA_PROCESSED / "risk_model.joblib"
 #   {"eval": RiskModel, "demo": RiskModel}: see risk_model.RiskModel
 
+WEIGHT_TUNING: Path = RESULTS / "weight_tuning.csv"   # one row per weight combination tried (Phase 5)
+
 # Phase 3 results (for the report)
 EXPERIMENT_LOG: Path = RESULTS / "experiment_log.csv"          # one row per model run
 MODEL_SCORES: Path = RESULTS / "model_scores.csv"              # validation scores of every model tried
@@ -98,6 +100,13 @@ HEALTH_CHECKS: Path = RESULTS / "health_checks.csv"            # leakage and shu
 CALIBRATION_TABLE: Path = RESULTS / "calibration.csv"          # predicted vs observed, by risk decile
 TEST_SCORES: Path = RESULTS / "test_scores.csv"                # final test (made only with --final-test)
 DECISION_GATE_CHECK1: Path = RESULTS / "decision_gate_check1.csv"   # Phase 4, check 1 (with --final-test)
+
+# Phase 6 results (scripts/04_evaluate_routes.py)
+ROUTE_RESULTS: Path = RESULTS / "route_results.csv"        # one row per (trip, route)
+ROUTE_SUMMARY: Path = RESULTS / "route_summary.csv"        # averages per route: the report's results table
+ASTAR_VS_DIJKSTRA: Path = RESULTS / "astar_vs_dijkstra.csv"
+DECISION_GATE_CHECK2: Path = RESULTS / "decision_gate_check2.csv"   # Phase 4, check 2
+DECISION_GATE: Path = RESULTS / "decision_gate.csv"                 # Phase 4, final decision (checks 1 + 2)
 
 # Edge attributes every street in STREET_GRAPH_EVAL / STREET_GRAPH_DEMO must carry
 EDGE_ATTRIBUTES: tuple[str, ...] = (
@@ -334,11 +343,30 @@ STREET_GRAPHS: dict[date, Path] = {
 # ---------------------------------------------------------------------------
 # Routing (Phase 5)
 # ---------------------------------------------------------------------------
-DEFAULT_WEIGHTS: dict[str, float] = {"crime": 0.5, "dark": 0.5, "isolated": 0.5}
-# NOTE: crime_score now runs 0-25 (see CRIME_SCORE_CAP), so crime 0.5 makes a
-# capped street cost 13.5x its length. Tune "crime" down (start ~0.02-0.05)
-# after the Phase 2 lighting/isolation fixes, so routes stay within MAX_DETOUR_RATIO.
+# Shared weights for Routes 2 and 3, picked by scripts/tune_weights.py on 100
+# practice trips (seed TUNING_SEED, no Phase 6 trips, no Oct-Dec 2025 crimes):
+# the strongest combination where BOTH safer routes keep >= 90% of trips within
+# MAX_DETOUR_RATIO (here 91% and 90%, median about 7% longer than the shortest).
+# Fixed before Phase 6; results/weight_tuning.csv has every combination tried.
+# If the Phase 2 lighting/isolation numbers change, re-run the tuning.
+DEFAULT_WEIGHTS: dict[str, float] = {"crime": 0.3, "dark": 1.0, "isolated": 2.0}
 MAX_DETOUR_RATIO: float = 1.25   # target when tuning weights
+
+# Weight tuning (scripts/tune_weights.py, saferoutes.tuning). Fixed BEFORE Phase 6.
+# One shared set of weights for Routes 2 and 3, picked on PRACTICE trips (a
+# different seed from Phase 6, overlap removed) using only what the routes
+# already know: length, lighting, isolation and past crimes. Real Oct-Dec 2025
+# crimes are never used here; they are kept for Phase 6.
+TUNING_SEED: int = 7                       # practice trips (Phase 6 uses RANDOM_SEED)
+TUNING_N_TRIPS: int = 100
+TUNING_GRID: dict[str, tuple[float, ...]] = {
+    "crime": (0.0, 0.01, 0.02, 0.03, 0.05, 0.1, 0.2, 0.3),
+    "dark": (0.25, 0.5, 1.0, 2.0),
+    "isolated": (0.25, 0.5, 1.0, 2.0),
+}
+# (The first grid stopped at 0.1 / 1.0 / 1.0 and its winner was that top
+# corner, still inside the detour limit, so the grid was widened upward.)
+TUNING_MIN_SHARE_WITHIN_DETOUR: float = 0.9   # both routes: >= 90% of trips within MAX_DETOUR_RATIO
 
 # Turning a clicked point into a start/end intersection (routing.nearest_node)
 INTERSECTION_SNAP_M: float = 15.0   # an intersection this close is used directly
@@ -356,3 +384,11 @@ EVAL_N_TRIPS: int = 100
 TRIP_MIN_M: float = 500.0
 TRIP_MAX_M: float = 3000.0
 RANDOM_SEED: int = 42
+# Phase 4, check 2 (fixed BEFORE Phase 6 is run): Route 3 passes fewer real
+# Oct-Dec 2025 crimes than Route 2 for about the same extra distance:
+#   fewer:      total crimes passed (Route 3 - Route 2) < 0, and the upper end of
+#               its paired bootstrap range (BOOTSTRAP_RESAMPLES, resampling trips)
+#               at CHECK2_CONFIDENCE is below 0
+#   same extra: |mean extra % of Route 3 - mean extra % of Route 2| <= CHECK2_MAX_EXTRA_GAP_PCT
+CHECK2_CONFIDENCE: float = 0.95
+CHECK2_MAX_EXTRA_GAP_PCT: float = 2.0
