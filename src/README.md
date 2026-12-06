@@ -39,6 +39,7 @@ Each file reads the files the previous one saved, and saves files for the next o
 | `scripts/01_prepare_data.py` | `data_pipeline.run()` | 1, step 2: clean and cut to the study area |
 | `scripts/02_build_graph.py` | `street_graph.run()` | 2 |
 | `scripts/03_train_model.py` | functions in `risk_model` | 3 |
+| `scripts/tune_weights.py` | `tuning.run()` | 5: pick the shared weights for Routes 2 and 3 (before Phase 6) |
 | `scripts/04_evaluate_routes.py` | functions in `evaluation` (which uses `routing`) | 6 |
 | `app/streamlit_app.py` | functions in `routing` | 7 |
 
@@ -181,11 +182,23 @@ Both crime numbers are made by the same function, `street_graph.street_scores`: 
 
 **Output:** `Route` objects in memory (list of intersections, length, cost, number of intersections A* explored). Nothing is saved to disk.
 
-**Main functions:** `attach_model_risk` (puts the ML risk on streets), `nearest_node`, `edge_cost`, `straight_line_heuristic`, `astar` (our own implementation), `dijkstra_cost` (correctness check), `shortest_route`, `safer_route_counts`, `safer_route_model`, `three_routes`, and optional `pareto_routes`.
+**Main functions:** `attach_model_risk` (puts the ML risk on streets; run once per graph, then save to `STREET_GRAPH_EVAL_ML` / `STREET_GRAPH_DEMO_ML`), `nearest_node` (point → start/end intersection: a corner within 15 m, else the nearer end of the nearest street; returns the id and the snap distance; error if > 200 m from every street), `edge_cost`, `straight_line_heuristic`, `astar` (our own implementation; cheapest of parallel streets, loop streets skipped), `dijkstra_cost` (correctness check), `shortest_route`, `safer_route_counts`, `safer_route_model`, `three_routes`, `route_stats` (length, % lit, isolated metres, past-crime exposure) and `compare_to_shortest` (one sentence for the app, e.g. "25% more of the path length is lit (55% -> 80%)"), and optional `pareto_routes`.
 
 **Checked by:** `tests/test_routing.py` (A* must give the same cost as Dijkstra).
 
 **Used by:** `evaluation`, the app.
+
+---
+
+### `tuning.py`: Phase 5, picking the weights ✅
+
+**Owner:** Routing person
+
+**What it does:** picks ONE set of weights (crime, dark, isolated) shared by Routes 2 and 3, by trying every combination in `config.TUNING_GRID` on 100 **practice** trips (seed `TUNING_SEED`, every Phase 6 trip removed). It measures only what the routes already know (length, lighting, isolation, past crimes), never the Oct–Dec 2025 crimes. A combination passes if both safer routes keep at least 90% of trips within 25% of the shortest; the passing one with the biggest average safety gain wins (ties: smaller weights).
+
+**Input:** `street_graph_eval.graphml`, `node_risk_eval.parquet`. **Output:** `results/weight_tuning.csv`; the winner is copied into `config.DEFAULT_WEIGHTS`.
+
+**Main functions:** `weight_grid`, `practice_trips` (uses `evaluation.sample_trips`), `tuning_table`, `pick_weights`, `run`.
 
 ---
 

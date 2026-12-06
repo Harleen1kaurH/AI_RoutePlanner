@@ -89,6 +89,9 @@ NODE_RISK_DEMO: Path = DATA_PROCESSED / "node_risk_demo.parquet"   # cut-off = D
 MODEL_FILE: Path = DATA_PROCESSED / "risk_model.joblib"
 #   {"eval": RiskModel, "demo": RiskModel}: see risk_model.RiskModel
 
+WEIGHT_TUNING: Path = RESULTS / "weight_tuning.csv"   # one row per weight combination tried (Phase 5)
+PRESET_TUNING: Path = RESULTS / "preset_tuning.csv"   # one row per (preset, crime source, combination) tried
+
 # Phase 3 results (for the report)
 EXPERIMENT_LOG: Path = RESULTS / "experiment_log.csv"          # one row per model run
 MODEL_SCORES: Path = RESULTS / "model_scores.csv"              # validation scores of every model tried
@@ -98,6 +101,13 @@ HEALTH_CHECKS: Path = RESULTS / "health_checks.csv"            # leakage and shu
 CALIBRATION_TABLE: Path = RESULTS / "calibration.csv"          # predicted vs observed, by risk decile
 TEST_SCORES: Path = RESULTS / "test_scores.csv"                # final test (made only with --final-test)
 DECISION_GATE_CHECK1: Path = RESULTS / "decision_gate_check1.csv"   # Phase 4, check 1 (with --final-test)
+
+# Phase 6 results (scripts/04_evaluate_routes.py)
+ROUTE_RESULTS: Path = RESULTS / "route_results.csv"        # one row per (trip, route)
+ROUTE_SUMMARY: Path = RESULTS / "route_summary.csv"        # averages per route: the report's results table
+ASTAR_VS_DIJKSTRA: Path = RESULTS / "astar_vs_dijkstra.csv"
+DECISION_GATE_CHECK2: Path = RESULTS / "decision_gate_check2.csv"   # Phase 4, check 2
+DECISION_GATE: Path = RESULTS / "decision_gate.csv"                 # Phase 4, final decision (checks 1 + 2)
 
 # Edge attributes every street in STREET_GRAPH_EVAL / STREET_GRAPH_DEMO must carry
 EDGE_ATTRIBUTES: tuple[str, ...] = (
@@ -334,8 +344,102 @@ STREET_GRAPHS: dict[date, Path] = {
 # ---------------------------------------------------------------------------
 # Routing (Phase 5)
 # ---------------------------------------------------------------------------
-DEFAULT_WEIGHTS: dict[str, float] = {"crime": 0.5, "dark": 0.5, "isolated": 0.5}
+# Shared weights for Routes 2 and 3, picked by scripts/tune_weights.py on 100
+# practice trips (seed TUNING_SEED, no Phase 6 trips, no Oct-Dec 2025 crimes):
+# the strongest combination where BOTH safer routes keep >= 90% of trips within
+# MAX_DETOUR_RATIO (here 91% and 90%, median about 7% longer than the shortest).
+# Fixed before Phase 6; results/weight_tuning.csv has every combination tried.
+# If the Phase 2 lighting/isolation numbers change, re-run the tuning.
+DEFAULT_WEIGHTS: dict[str, float] = {"crime": 0.3, "dark": 1.0, "isolated": 2.0}
 MAX_DETOUR_RATIO: float = 1.25   # target when tuning weights
+
+# Weight tuning (scripts/tune_weights.py, saferoutes.tuning). Fixed BEFORE Phase 6.
+# One shared set of weights for Routes 2 and 3, picked on PRACTICE trips (a
+# different seed from Phase 6, overlap removed) using only what the routes
+# already know: length, lighting, isolation and past crimes. Real Oct-Dec 2025
+# crimes are never used here; they are kept for Phase 6.
+TUNING_SEED: int = 7                       # practice trips (Phase 6 uses RANDOM_SEED)
+TUNING_N_TRIPS: int = 100
+TUNING_GRID: dict[str, tuple[float, ...]] = {
+    "crime": (0.0, 0.01, 0.02, 0.03, 0.05, 0.1, 0.2, 0.3),
+    "dark": (0.25, 0.5, 1.0, 2.0),
+    "isolated": (0.25, 0.5, 1.0, 2.0),
+}
+# (The first grid stopped at 0.1 / 1.0 / 1.0 and its winner was that top
+# corner, still inside the detour limit, so the grid was widened upward.)
+TUNING_MIN_SHARE_WITHIN_DETOUR: float = 0.9   # both routes: >= 90% of trips within MAX_DETOUR_RATIO
+
+# Three paths for users (routing.user_routes): shortest, fewest past incidents,
+# best lit. Each preset's weights are picked by scripts/tune_presets.py on the
+# same practice trips (TUNING_SEED), once with each crime source ("counts" =
+# crime_score, "model" = model_risk_score), then frozen in PRESET_WEIGHTS.
+#   fewest_incidents: crime only; pick the crime weight that avoids the most
+#                     PAST crimes (past_crime_cut)
+#   best_lit:         light + isolation, a little crime (at least 0.05, so it
+#                     always avoids some past crime); pick the biggest average
+#                     of dark_cut and isolated_cut
+# Both: the route must keep >= TUNING_MIN_SHARE_WITHIN_DETOUR of trips within
+# MAX_DETOUR_RATIO. Ties go to the smaller weights.
+PRESET_GRIDS: dict[str, dict[str, tuple[float, ...]]] = {
+    "fewest_incidents": {"crime": (0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 3.0, 5.0),
+                         "dark": (0.0,), "isolated": (0.0,)},
+    "best_lit": {"crime": (0.05, 0.1),      # never 0: best lit stays "kinda safe" too
+                 "dark": (0.5, 1.0, 2.0, 3.0), "isolated": (0.5, 1.0, 2.0, 3.0)},
+}
+PRESET_GOALS: dict[str, tuple[str, ...]] = {          # which cuts each preset maximises
+    "fewest_incidents": ("past_crime_cut",),
+    "best_lit": ("dark_cut", "isolated_cut"),
+}
+
+# Chosen by scripts/tune_presets.py (practice trips only; results/preset_tuning.csv).
+# FROZEN before the comparison on the Phase 6 trips: do not change after it.
+#   (preset, crime source) -> {"crime", "dark", "isolated"}
+# Practice-trip numbers (share of trips within 25%, median extra, cuts vs shortest):
+#   fewest_incidents/counts: 90%, +3.0%, past crimes -95%
+#   fewest_incidents/model:  96%, +3.4%, past crimes -85% (ML risk is spread over
+#                            more streets, so a weaker weight already steers hard)
+#   best_lit/counts:         91%, +4.3%, unlit -43%, isolated -80%, past crimes -59%
+#   best_lit/model:          91%, +4.3%, unlit -46%, isolated -74%, past crimes -54%
+PRESET_WEIGHTS: dict[tuple[str, str], dict[str, float]] = {
+    ("fewest_incidents", "counts"): {"crime": 1.0, "dark": 0.0, "isolated": 0.0},
+    ("fewest_incidents", "model"): {"crime": 0.5, "dark": 0.0, "isolated": 0.0},
+    ("best_lit", "counts"): {"crime": 0.05, "dark": 2.0, "isolated": 2.0},
+    ("best_lit", "model"): {"crime": 0.05, "dark": 3.0, "isolated": 1.0},
+}
+
+# Which crime source the user paths use (decided by the team after
+# scripts/compare_presets.py; both presets use the same source).
+# Rule, fixed BEFORE the comparison is run, on the Phase 6 trips (seed
+# RANDOM_SEED) with the real test-period crimes, for "fewest_incidents":
+#   1. crimes passed, ML minus counts, paired bootstrap (BOOTSTRAP_RESAMPLES,
+#      SOURCE_DECISION_CONFIDENCE): range entirely below 0 -> "model" wins;
+#      entirely above 0 -> "counts" wins; includes 0 -> "counts" (simpler, no ML needed)
+#   2. the winner's mean extra length must be <= (MAX_DETOUR_RATIO - 1) x 100 %;
+#      if not, the other source if it is; if neither, re-tune with smaller weights
+SOURCE_DECISION_CONFIDENCE: float = 0.95
+# Team decision (Dec 6): "model". The comparison found no clear difference in
+# real crimes at route corners (ML 22, counts 20, of 85 on the shortest routes),
+# so the rule above said "counts"; the team chose the ML risk as the better
+# predictor (Phase 3). If the ML scores are missing, user_routes falls back to
+# "counts" with a warning.
+USER_CRIME_SOURCE: str = "model"
+USER_PATH_LABELS: dict[str, str] = {
+    "shortest": "Shortest",
+    "fewest_incidents": "Fewest past incidents",
+    "best_lit": "Best lit",
+}
+PRESET_RESULTS: Path = RESULTS / "preset_results.csv"     # one row per (trip, path)
+PRESET_SUMMARY: Path = RESULTS / "preset_summary.csv"     # averages per path
+PRESET_DECISION: Path = RESULTS / "preset_decision.csv"   # the crime-source rule, applied
+
+# Turning a clicked point into a start/end intersection (routing.nearest_node)
+INTERSECTION_SNAP_M: float = 15.0   # an intersection this close is used directly
+ROUTE_SNAP_MAX_M: float = 200.0     # farther than this from every street = outside the map
+
+# Scored graphs: the Phase 2 graphs plus model_risk_score (routing.attach_model_risk),
+# saved once so routing never has to re-score them.
+STREET_GRAPH_EVAL_ML: Path = DATA_PROCESSED / "street_graph_eval_ml.graphml"   # eval graph + NODE_RISK_EVAL
+STREET_GRAPH_DEMO_ML: Path = DATA_PROCESSED / "street_graph_demo_ml.graphml"   # demo graph + NODE_RISK_DEMO
 
 # ---------------------------------------------------------------------------
 # Evaluation (Phase 6)
@@ -344,3 +448,11 @@ EVAL_N_TRIPS: int = 100
 TRIP_MIN_M: float = 500.0
 TRIP_MAX_M: float = 3000.0
 RANDOM_SEED: int = 42
+# Phase 4, check 2 (fixed BEFORE Phase 6 is run): Route 3 passes fewer real
+# Oct-Dec 2025 crimes than Route 2 for about the same extra distance:
+#   fewer:      total crimes passed (Route 3 - Route 2) < 0, and the upper end of
+#               its paired bootstrap range (BOOTSTRAP_RESAMPLES, resampling trips)
+#               at CHECK2_CONFIDENCE is below 0
+#   same extra: |mean extra % of Route 3 - mean extra % of Route 2| <= CHECK2_MAX_EXTRA_GAP_PCT
+CHECK2_CONFIDENCE: float = 0.95
+CHECK2_MAX_EXTRA_GAP_PCT: float = 2.0
