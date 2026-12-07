@@ -31,8 +31,11 @@ import streamlit as st
 from pyproj import Transformer
 from streamlit_folium import st_folium
 
-from saferoutes import config, evaluation, routing, street_graph
-from saferoutes.routing import RiskSource, Route, Weights
+from saferoutes import config, routing, street_graph
+from saferoutes.routing import Route
+
+# The three user paths, keyed as in routing.user_routes.
+PathName = str   # "shortest", "fewest_incidents" or "best_lit"
 
 # ---------------------------------------------------------------------------
 # Settings for the page
@@ -47,9 +50,9 @@ MAP_START_CENTRE: tuple[float, float] = (45.4231, -75.6950)
 MAP_START_ZOOM: int = 15
 
 # Ready-made demo trips: name -> ((start lat, lon), (end lat, lon)).
-# Picked by trying trips between well-known places: on these, the safer route
-# clearly differs from the shortest, passes fewer past reports, and stays
-# within the 25% detour target (checked with the default weights).
+# Picked by trying trips between well-known places. Re-checked with the
+# team's three paths (Dec 6 data): on each, "Fewest past incidents" and
+# "Best lit" clearly differ from the shortest and stay within the 25% detour.
 PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
     "Carleton University → Lansdowne Park": ((45.3876, -75.6960), (45.3986, -75.6838)),
     "Chinatown → uOttawa": ((45.4110, -75.7060), (45.4246, -75.6860)),
@@ -58,26 +61,23 @@ PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
 }
 NO_PRESET: str = "None (click on the map)"
 
-# A click farther than this from any intersection is ignored (e.g. a click in
-# the river or outside the study area would otherwise snap somewhere odd).
-MAX_CLICK_DISTANCE_M: float = 150.0
-
 # How many night crimes one "Add incident" click adds at an intersection.
 # Click the same spot again to add more.
 FAKE_CRIMES_PER_INCIDENT: int = 1
 
-# Name and colour of each route. Colour-blind-safe colours.
-ROUTE_STYLE: dict[RiskSource, tuple[str, str]] = {
-    "none": ("Shortest", "#009E73"),              # green
-    "counts": ("Safer (past reports)", "#0072B2"),  # blue
-    "model": ("Safer (ML model)", "#E69F00"),     # orange
+# Name and colour of each path. Names come from the team's config;
+# colours are colour-blind-safe.
+ROUTE_STYLE: dict[PathName, tuple[str, str]] = {
+    "shortest": (config.USER_PATH_LABELS["shortest"], "#009E73"),                  # green
+    "fewest_incidents": (config.USER_PATH_LABELS["fewest_incidents"], "#0072B2"),  # blue
+    "best_lit": (config.USER_PATH_LABELS["best_lit"], "#E69F00"),                  # orange
 }
-# Line width and dash for each route. Drawn widest first, so where routes
+# Line width and dash for each path. Drawn widest first, so where paths
 # share streets all of them stay visible (a thin line on top of a wide one).
-ROUTE_LINE: dict[RiskSource, tuple[int, str | None]] = {
-    "none": (10, None),
-    "counts": (6, None),
-    "model": (3, "8 6"),          # dashed
+ROUTE_LINE: dict[PathName, tuple[int, str | None]] = {
+    "shortest": (10, None),
+    "fewest_incidents": (6, None),
+    "best_lit": (3, "8 6"),          # dashed
 }
 MAP_HEIGHT_PX: int = 620
 CLICK_MODES: dict[str, str] = {
@@ -186,8 +186,12 @@ def to_latlon(x: float, y: float) -> tuple[float, float]:
 
 
 def snap_to_node(G: nx.MultiDiGraph, lat: float, lon: float) -> int:
-    """The intersection closest to a map point (uses routing.nearest_node)."""
-    return routing.nearest_node(G, *to_metres(lat, lon))
+    """The start/end intersection for a map point, using the team's
+    routing.nearest_node: a corner within 15 m, otherwise the nearer end of
+    the nearest street. Raises ValueError if the point is farther than
+    config.ROUTE_SNAP_MAX_M (200 m) from every street (outside the map)."""
+    node, _distance_m = routing.nearest_node(G, *to_metres(lat, lon))
+    return node
 
 
 # ---------------------------------------------------------------------------
@@ -264,17 +268,17 @@ def read_new_click(map_output: dict | None) -> tuple[float, float] | None:
 
 
 TOO_FAR_MESSAGE: str = (
-    f"No street within {MAX_CLICK_DISTANCE_M:.0f} m of that click. Click closer to a street."
+    f"No street within {config.ROUTE_SNAP_MAX_M:.0f} m of that point. Choose a place closer to a street."
 )
 
 
 def snap_click(G: nx.MultiDiGraph, lat: float, lon: float) -> int | None:
-    """The intersection nearest a click, or None if it's farther than
-    MAX_CLICK_DISTANCE_M (a click in the river or outside the study area)."""
-    node = snap_to_node(G, lat, lon)
-    x, y = to_metres(lat, lon)
-    distance = ((G.nodes[node]["x"] - x) ** 2 + (G.nodes[node]["y"] - y) ** 2) ** 0.5
-    return node if distance <= MAX_CLICK_DISTANCE_M else None
+    """The intersection for a click, or None if it's outside the map
+    (farther than config.ROUTE_SNAP_MAX_M from every street)."""
+    try:
+        return snap_to_node(G, lat, lon)
+    except ValueError:
+        return None
 
 
 def pick_points(G: nx.MultiDiGraph, lat: float, lon: float) -> str | None:
@@ -364,58 +368,54 @@ def reset_incidents(data: DemoData) -> None:
 # ---------------------------------------------------------------------------
 # 6. Routes and their numbers
 # ---------------------------------------------------------------------------
-def compute_routes(data: DemoData, source: int, target: int) -> dict[RiskSource, Route]:
-    """The three routes (or two, if the ML risk isn't loaded), keyed
-    "none", "counts", "model". Raises nx.NetworkXNoPath if there is no route.
+def compute_routes(data: DemoData, source: int, target: int) -> dict[PathName, Route]:
+    """The team's three user paths, keyed "shortest", "fewest_incidents",
+    "best_lit" (routing.user_routes, with the team's frozen weights).
+    Raises nx.NetworkXNoPath if there is no route.
 
     Streamlit re-runs the page for every click, even ones that don't change
-    the trip (e.g. switching the click mode). A* over the whole city takes a
-    moment, so the last answer is kept in st.session_state and reused while
-    the trip and the fake incidents are the same.
-    (Until step 3 switches to routing.user_routes, the default weights are used.)
+    the trip. A* over the whole city takes a moment, so the last answer is
+    kept in st.session_state and reused while the trip and the fake
+    incidents are the same.
     """
-    weights = Weights()
     question = (source, target, tuple(data.incidents), data.has_model)
     saved = st.session_state.get("route_cache")
     if saved is not None and saved[0] == question:
         return saved[1]
 
-    if data.has_model:
-        routes = routing.three_routes(data.G, source, target, weights)
-    else:   # Phase 3 not ready: Routes 1 and 2 only
-        routes = {
-            "none": routing.shortest_route(data.G, source, target),
-            "counts": routing.safer_route_counts(data.G, source, target, weights),
-        }
+    # Uses the ML risk (config.USER_CRIME_SOURCE); if it isn't loaded,
+    # user_routes falls back to past crime counts by itself.
+    routes = routing.user_routes(data.G, source, target)
     st.session_state["route_cache"] = (question, routes)
     return routes
 
 
-def route_stats(data: DemoData, routes: dict[RiskSource, Route]) -> pd.DataFrame:
-    """One row per route: length, extra % vs shortest, past reports within 50 m,
-    % lit and isolated metres. Flags routes longer than
-    config.MAX_DETOUR_RATIO x the shortest.
+def route_stats(data: DemoData, routes: dict[PathName, Route]) -> pd.DataFrame:
+    """One row per path: length, extra % vs shortest, % lit, isolated metres
+    and past incidents. Flags paths longer than config.MAX_DETOUR_RATIO x the
+    shortest.
 
-    The measuring itself is Phase 6's evaluation.route_measures, so the demo
-    table and the report measure routes the same way. Here it is given the
-    past night crimes (data.night_crimes) instead of the test-period ones.
+    The numbers are the team's (routing.describe_user_routes), so the app,
+    the sentence and the report use one definition. "Past incidents" = past
+    crimes at the corners the path passes (the streets' past_crimes).
     """
-    shortest_m = routes["none"].length_m
+    described = routing.describe_user_routes(data.G, routes)
+    shortest_m = routes["shortest"].length_m
     rows = []
-    for risk_source, route in routes.items():
-        measures = evaluation.route_measures(data.G, route, data.night_crimes)
+    for name, route in routes.items():
+        stats = described[name]["stats"]
         extra = route.length_m / shortest_m - 1 if shortest_m > 0 else 0.0
         too_long = route.length_m > config.MAX_DETOUR_RATIO * shortest_m
         rows.append({
-            "Route": ROUTE_STYLE[risk_source][0],
-            "Length (km)": round(route.length_m / 1000, 2),
-            "Extra vs shortest": "—" if risk_source == "none" else f"+{extra:.0%}",
-            "Past reports within 50 m": int(measures["crimes_passed"]),
-            "% lit": round(measures["pct_lit"]),
-            "Isolated (m)": round(measures["isolated_m"]),
+            "Path": ROUTE_STYLE[name][0],
+            "Length (km)": round(stats["length_m"] / 1000, 2),
+            "Extra vs shortest": "—" if name == "shortest" else f"+{extra:.0%}",
+            "Past incidents": round(stats["past_crimes"]),
+            "% lit": round(stats["pct_lit"]),
+            "Isolated (m)": round(stats["isolated_m"]),
             "Note": f"over +{config.MAX_DETOUR_RATIO - 1:.0%} detour" if too_long else "",
         })
-    return pd.DataFrame(rows).set_index("Route")
+    return pd.DataFrame(rows).set_index("Path")
 
 
 # ---------------------------------------------------------------------------
@@ -429,17 +429,17 @@ def base_map() -> folium.Map:
                       tiles="OpenStreetMap", control_scale=True)
 
 
-def draw_routes(data: DemoData, routes: dict[RiskSource, Route]) -> folium.FeatureGroup:
+def draw_routes(data: DemoData, routes: dict[PathName, Route]) -> folium.FeatureGroup:
     """Build the layer drawn on top of the map: the routes in their
     ROUTE_STYLE colours (with a tooltip each), start and end markers and
     fake incident markers. (The legend is in the table beside the map.)"""
     layer = folium.FeatureGroup(name="Routes")
 
     # Widest first (see ROUTE_LINE), so overlapping routes all stay visible.
-    for risk_source in sorted(routes, key=lambda r: -ROUTE_LINE[r][0]):
-        route = routes[risk_source]
-        name, colour = ROUTE_STYLE[risk_source]
-        width, dash = ROUTE_LINE[risk_source]
+    for path in sorted(routes, key=lambda p: -ROUTE_LINE[p][0]):
+        route = routes[path]
+        name, colour = ROUTE_STYLE[path]
+        width, dash = ROUTE_LINE[path]
         folium.PolyLine(
             route_latlon(data.G, route),
             color=colour, weight=width, opacity=0.85, dash_array=dash,
@@ -497,7 +497,7 @@ def route_latlon(G: nx.MultiDiGraph, route: Route) -> list[tuple[float, float]]:
     return list(zip(lats, lons))
 
 
-def route_focus(G: nx.MultiDiGraph, routes: dict[RiskSource, Route]) -> tuple[tuple[float, float], int]:
+def route_focus(G: nx.MultiDiGraph, routes: dict[PathName, Route]) -> tuple[tuple[float, float], int]:
     """Map centre (lat, lon) and zoom level that show all the routes."""
     nodes = {n for route in routes.values() for n in route.nodes}
     xs = [G.nodes[n]["x"] for n in nodes]
@@ -509,12 +509,12 @@ def route_focus(G: nx.MultiDiGraph, routes: dict[RiskSource, Route]) -> tuple[tu
     return centre, zoom
 
 
-def legend_html(routes: dict[RiskSource, Route]) -> str:
+def legend_html(routes: dict[PathName, Route]) -> str:
     """A colour swatch and name for each route on the map."""
     items = []
-    for risk_source in routes:
-        name, colour = ROUTE_STYLE[risk_source]
-        dashed = ROUTE_LINE[risk_source][1] is not None
+    for path in routes:
+        name, colour = ROUTE_STYLE[path]
+        dashed = ROUTE_LINE[path][1] is not None
         swatch = (f"border-top: 5px {'dashed' if dashed else 'solid'} {colour}; "
                   "display: inline-block; width: 32px; margin-right: 8px; vertical-align: middle;")
         items.append(f"<span style='{swatch}'></span>{name}")
@@ -560,7 +560,7 @@ def main() -> None:
         st.sidebar.info(data.model_note)
 
     # ---- Routes -----------------------------------------------------------
-    routes: dict[RiskSource, Route] = {}
+    routes: dict[PathName, Route] = {}
     trip = current_trip()
     if trip is not None:
         try:
