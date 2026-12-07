@@ -1,7 +1,7 @@
 # Look of the demo app (Phase 7): "midnight gold".
 # Streamlit reads this file when the app is started from the project folder
 # (streamlit run app/streamlit_app.py). Colours and fonts only; the page's
-# extra touches (background picture, see-through sidebar, gold button) are in
+# extra touches (background picture, see-through sidebar) are in
 # app/streamlit_app.py, page_style().
 
 [server]

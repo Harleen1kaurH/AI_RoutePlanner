@@ -33,18 +33,19 @@ import networkx as nx
 import pandas as pd
 import streamlit as st
 from geopy.exc import GeopyError
-from geopy.extra.rate_limiter import RateLimiter
-from geopy.geocoders import Nominatim
+from geopy.geocoders import Photon
 from pyproj import Transformer
 from streamlit_folium import st_folium
+from streamlit_searchbox import st_searchbox
 
 from saferoutes import config, evaluation, routing, street_graph
 from saferoutes.routing import Route, Weights
 
 from app_config import (   # the page's settings (app/app_config.py)
     PathName, GRAPH_CACHE, MAP_START_CENTRE, MAP_START_ZOOM, PRESET_TRIPS, NO_PRESET,
-    GEOCODER_APP_NAME, SEARCH_TIMEOUT_S, SEARCH_VIEWBOX, INCIDENTS_PER_CLICK, PATH_STYLE,
-    PATH_LINE, MAP_HEIGHT_PX, TILE_FILTER, APP_NAME, EYEBROW, BACKGROUND_URL, GOLD,
+    GEOCODER_APP_NAME, SEARCH_TIMEOUT_S, MIN_SEARCH_LETTERS, SEARCH_DEBOUNCE_MS,
+    SEARCH_SUGGESTIONS, SEARCH_BBOX, SEARCHBOX_STYLE, INCIDENTS_PER_CLICK, PATH_STYLE,
+    PATH_WIDTH, MAP_HEIGHT_PX, TILE_FILTER, APP_NAME, EYEBROW, BACKGROUND_URL, GOLD,
 )
 
 
@@ -150,8 +151,8 @@ STATE_DEFAULTS: dict[str, object] = {
     "start": None,        # start intersection (node id), None until chosen
     "end": None,          # end intersection (node id), None until chosen
     "last_click": None,   # (lat, lon) of the click already handled
-    "start_label": None,  # address the search found for the start, shown under the boxes
-    "end_label": None,    # same for the end
+    "start_label": None,  # name of the start place, shown in the From box
+    "end_label": None,    # same for the end (To box)
 }
 
 
@@ -184,6 +185,7 @@ def preset_trip_picker(G: nx.MultiDiGraph) -> None:
         ":material/map: Demo trip",
         [NO_PRESET, *PRESET_TRIPS],
         key="preset",
+        filter_mode=None,             # a plain list: no typing in the box
         on_change=_apply_preset,      # runs only when the choice changes
         args=(G,),
     )
@@ -198,102 +200,139 @@ def _apply_preset(G: nx.MultiDiGraph) -> None:
     st.session_state["start"] = snap_to_node(G, start_lat, start_lon)
     st.session_state["end"] = snap_to_node(G, end_lat, end_lon)
     start_name, end_name = choice.split(" → ")
-    st.session_state["from_text"], st.session_state["to_text"] = start_name, end_name
     st.session_state["start_label"], st.session_state["end_label"] = start_name, end_name
+    _refill_search_boxes()          # the boxes now show the two place names
 
 
 # ---------------------------------------------------------------------------
 # 4. Searching for the start and the destination
 
-@st.cache_resource
-def _geocoder():
-    """OpenStreetMap's address search, wrapped so that searches are at least
-    one second apart (Nominatim's usage policy). Made once and shared."""
-    nominatim = Nominatim(user_agent=GEOCODER_APP_NAME, timeout=SEARCH_TIMEOUT_S)
-    return RateLimiter(nominatim.geocode, min_delay_seconds=1.0, max_retries=1,
-                       swallow_exceptions=False)
+# The two suggestion boxes: which end of the trip each sets, its key, label and hint.
+SEARCH_BOXES: tuple[tuple[str, str, str, str], ...] = (
+    ("start", "from_box", ":material/location_on: From", "e.g. Rideau Centre"),
+    ("end", "to_box", ":material/location_on: To", "e.g. Carleton University"),
+)
 
 
-@st.cache_data(show_spinner=False, max_entries=500)
-def find_place(query: str) -> tuple[float, float, str] | None:
-    """(lat, lon, address found) for a typed place, or None if nothing in the
-    study area matches. Raises geopy's GeopyError if the search service
-    can't be reached (no internet, timeout).
+@st.cache_data(show_spinner=False, max_entries=1000)
+def find_places(text: str) -> list[tuple[str, float, float]]:
+    """Places matching the typed text, best first: (label, lat, lon).
 
-    @st.cache_data remembers each answer, so the same text is never looked
-    up twice (fast, and kind to the free service).
+    Asks Photon for up to SEARCH_SUGGESTIONS places inside the study area
+    (SEARCH_BBOX), preferring places near downtown. Raises geopy's GeopyError
+    if the service can't be reached (no internet, timeout).
+
+    @st.cache_data remembers each answer, so the same text is never looked up
+    twice (fast, and fair to the free service).
     """
-    location = _geocoder()(query, exactly_one=True, country_codes="ca",
-                           viewbox=SEARCH_VIEWBOX, bounded=True)
-    if location is None:
-        return None
-    return location.latitude, location.longitude, location.address
+    photon = Photon(user_agent=GEOCODER_APP_NAME, timeout=SEARCH_TIMEOUT_S)
+    locations = photon.geocode(text, exactly_one=False, limit=SEARCH_SUGGESTIONS,
+                               location_bias=MAP_START_CENTRE, bbox=SEARCH_BBOX,
+                               language="en") or []
+    places, seen = [], set()
+    for location in locations:
+        label = _place_label(location.raw.get("properties", {}))
+        if label and label not in seen:          # the same place can come back twice
+            seen.add(label)
+            places.append((label, location.latitude, location.longitude))
+    return places
+
+
+# Kinds of place worth naming in the label, e.g. "Parliament (station)".
+_LABELLED_KINDS: set[str] = {"railway", "public_transport", "amenity", "tourism", "leisure",
+                             "shop", "building", "office", "historic"}
+
+
+def _place_label(props: dict) -> str:
+    """A short, readable label from Photon's details of a place (the sidebar
+    is narrow), e.g. "Parliament (station), Centretown" for a named place or
+    "200 Lees Avenue, Old Ottawa East" for an address."""
+    street = " ".join(str(part) for part in (props.get("housenumber"), props.get("street")) if part)
+    main = props.get("name") or street
+    if not main:
+        return ""
+    if props.get("name") and props.get("osm_key") in _LABELLED_KINDS and props.get("osm_value"):
+        main += f" ({str(props['osm_value']).replace('_', ' ')})"
+    area = props.get("district") or props.get("locality") or props.get("city")
+    return f"{main}, {area}" if area and area not in main else main
+
+
+def suggest_places(text: str) -> list[tuple[str, tuple[float, float, str] | None]]:
+    """What a box's dropdown lists for the typed text: (label shown, value).
+    The value is (lat, lon, label) for a place, or None for a note (no match,
+    no internet), which does nothing when picked."""
+    text = text.strip()
+    if len(text) < MIN_SEARCH_LETTERS:
+        return []
+    try:
+        places = find_places(text)
+    except GeopyError:
+        return [("Search isn't reachable right now (no internet?). Use a demo trip.", None)]
+    if not places:
+        return [("No match in Ottawa. Try another spelling or a nearby place.", None)]
+    return [(label, (lat, lon, label)) for label, lat, lon in places]
 
 
 def search_boxes(G: nx.MultiDiGraph) -> None:
-    """ "From" and "To" boxes and a "Find routes" button, at the top of the
-    sidebar.
-
-    They sit in a form, so typing doesn't re-run the page: nothing happens
-    until the button is pressed. The search runs in the button's callback,
-    before the page re-runs, so the new trip shows straight away.
-    """
+    """"From" and "To" boxes at the top of the sidebar that suggest places
+    while you type; picking one sets that end of the trip. The routes appear
+    as soon as both are picked."""
     with st.sidebar:
-        with st.form("search"):
-            st.text_input(":material/location_on: From", key="from_text", placeholder="e.g. Rideau Centre")
-            st.text_input(":material/location_on: To", key="to_text", placeholder="e.g. 200 Lees Ave")
-            st.form_submit_button("Find routes", on_click=_search_trip, args=(G,),
-                                  type="primary", icon=":material/search:", width="stretch")
-
-        # The addresses the search found, when they say more than what was
-        # typed (a demo trip fills in its own place names, so nothing to add).
-        labels = (st.session_state["start_label"], st.session_state["end_label"])
-        typed = (st.session_state.get("from_text"), st.session_state.get("to_text"))
-        if all(labels) and labels != typed:
-            st.caption(f"From: {labels[0]}  \nTo: {labels[1]}")
+        _search_boxes_fragment(G)
 
 
-def _search_trip(G: nx.MultiDiGraph) -> None:
-    """Button callback - look up both places, snap each to an intersection and
-    make them the new trip. """
-    queries = {"start": st.session_state["from_text"].strip(),
-               "end": st.session_state["to_text"].strip()}
-    if not all(queries.values()):
-        st.session_state["message"] = "Type both a start and a destination."
+@st.fragment
+def _search_boxes_fragment(G: nx.MultiDiGraph) -> None:
+    """The boxes are a "fragment": while typing, only this part of the page
+    re-runs to update the suggestions, not the map. Picking a place re-runs
+    the whole page (in _choose_place), so the routes update."""
+    for which, key, label, hint in SEARCH_BOXES:
+        st.markdown(label)               # the boxes can't show icons, so the label sits above
+        st_searchbox(
+            suggest_places,
+            key=key,
+            placeholder=hint,
+            default_searchterm=st.session_state[f"{which}_label"] or "",
+            debounce=SEARCH_DEBOUNCE_MS,         # wait for a pause in typing
+            rerun_scope="fragment",
+            edit_after_submit="option",          # click a picked place to edit it
+            style_overrides=SEARCHBOX_STYLE,
+            submit_function=lambda place, which=which: _choose_place(G, which, place),
+            reset_function=lambda which=which: _forget_place(which),
+        )
+
+
+def _choose_place(G: nx.MultiDiGraph, which: str, place: tuple[float, float, str] | None) -> None:
+    """A place was picked in the "start" or "end" box: snap it to the nearest
+    intersection and make it that end of the trip, then re-run the page."""
+    if place is None:                    # a note ("no match"), not a place
         return
-
-    found = {}
-    for which, query in queries.items():
-        try:
-            place = find_place(query)
-        except GeopyError:
-            st.session_state["message"] = (
-                "The address search isn't reachable right now (no internet?). "
-                "Pick a demo trip in the sidebar instead.")
-            return
-        if place is None:
-            st.session_state["message"] = f"Couldn't find \"{query}\" in Ottawa. Try a fuller address."
-            return
-        lat, lon, address = place
-        node = snap_point(G, lat, lon)
-        if node is None:
-            st.session_state["message"] = f'"{query}" is outside the map. Try a place in Ottawa.'
-            return
-        found[which] = (node, _short_address(address))
-
-    if found["start"][0] == found["end"][0]:
-        st.session_state["message"] = "Start and destination are the same place. Try two different places."
-        return
-
-    st.session_state["start"], st.session_state["start_label"] = found["start"]
-    st.session_state["end"], st.session_state["end_label"] = found["end"]
-    st.session_state["preset"] = NO_PRESET      # the trip is the user's own now
+    lat, lon, label = place
+    node = snap_point(G, lat, lon)
+    other = st.session_state["end" if which == "start" else "start"]
+    if node is None:
+        st.session_state["message"] = f'"{label}" is outside the map. Pick a place in Ottawa.'
+    elif node == other:
+        st.session_state["message"] = "Start and destination are the same place. Pick two different places."
+    else:
+        st.session_state[which], st.session_state[f"{which}_label"] = node, label
+        st.session_state["preset"] = NO_PRESET      # the trip is the user's own now
+    st.rerun()                           # the whole page, so the routes update
 
 
-def _short_address(address: str, parts: int = 3) -> str:
-    """Nominatim's addresses are long ("Rideau Centre, 50, Rideau Street,
-    Byward Market, ..., Ontario, K1N 9J7, Canada"); keep the first few parts."""
-    return ", ".join(part.strip() for part in address.split(",")[:parts])
+def _forget_place(which: str) -> None:
+    """A box was cleared (its x): forget that end of the trip."""
+    st.session_state[which] = st.session_state[f"{which}_label"] = None
+    st.session_state["preset"] = NO_PRESET
+    st.rerun()
+
+
+def _refill_search_boxes() -> None:
+    """Make both boxes start over, showing start_label / end_label (or empty).
+    Used by the demo trips and Clear trip. Each box keeps its state under its
+    key; removing it makes the box draw itself again from its defaults."""
+    for _, key, _, _ in SEARCH_BOXES:
+        st.session_state.pop(key, None)
 
 
 def snap_point(G: nx.MultiDiGraph, lat: float, lon: float) -> int | None:
@@ -317,7 +356,7 @@ def read_new_click(map_output: dict | None) -> tuple[float, float] | None:
     """The (lat, lon) of a NEW click on the map, or None.
 
     The map widget reports its last click on every re-run, not just once. So
-    pressing any button afterwards (Reset, Find routes) would "replay" that
+    pressing any button afterwards (Reset, Clear trip) would "replay" that
     click and add the same incident again. We remember the click we already
     handled in st.session_state["last_click"] and skip it.
     """
@@ -420,8 +459,7 @@ def path_summaries_html(routes: dict[PathName, Route], described: dict[PathName,
     items = []
     for name in routes:
         label, colour = PATH_STYLE[name]
-        dashed = PATH_LINE[name][1] is not None
-        swatch = (f"border-top: 5px {'dashed' if dashed else 'solid'} {colour}; "
+        swatch = (f"border-top: 5px solid {colour}; "
                   "display: inline-block; width: 32px; margin-right: 8px; vertical-align: middle;")
         items.append(
             f"<div style='margin-bottom: 0.6em'><span style='{swatch}'></span><b>{label}</b><br>"
@@ -464,14 +502,13 @@ def draw_paths(data: DemoData, routes: dict[PathName, Route]) -> folium.FeatureG
     markers. (The legend is beside the map, with the table.)"""
     layer = folium.FeatureGroup(name="Paths")
 
-    # Widest first (see PATH_LINE), so overlapping paths all stay visible.
-    for name in sorted(routes, key=lambda p: -PATH_LINE[p][0]):
+    # Widest first (see PATH_WIDTH), so overlapping paths all stay visible.
+    for name in sorted(routes, key=lambda p: -PATH_WIDTH[p]):
         route = routes[name]
         label, colour = PATH_STYLE[name]
-        width, dash = PATH_LINE[name]
         folium.PolyLine(
             path_latlon(data.G, name, route),
-            color=colour, weight=width, opacity=0.85, dash_array=dash,
+            color=colour, weight=PATH_WIDTH[name], opacity=0.85,
             tooltip=f"{label}: {route.length_m / 1000:.2f} km",
         ).add_to(layer)
 
@@ -534,7 +571,7 @@ def instruction() -> str:
 
 def page_style() -> None:
     """The extra touches of the design that the theme file can't do: the
-    background picture, a see-through sidebar, the gold "Find routes" button,
+    background picture, a see-through sidebar,
     rounded map corners, the brand line and the small capital-letter line.
 
     Streamlit has no setting for these, so they are CSS rules aimed at
@@ -552,11 +589,6 @@ def page_style() -> None:
         background: rgba(8, 12, 22, 0.86);
         border-right: 1px solid rgba(231, 184, 92, 0.14);
     }}
-    [data-testid="stBaseButton-primaryFormSubmit"] {{
-        background: linear-gradient(180deg, #F3D28E 0%, #D7A243 100%);
-        color: #1B1406; border: none; font-weight: 600;
-    }}
-    [data-testid="stBaseButton-primaryFormSubmit"]:hover {{ filter: brightness(1.07); color: #1B1406; }}
     iframe[title="streamlit_folium.st_folium"] {{ border-radius: 0.5rem; }}
     .sw-brand {{ display: flex; align-items: center; gap: 0.65rem; font-family: Lora, serif;
                  font-size: 1.45rem; font-weight: 600; color: #F2EBDD; margin: -2.2rem 0 1rem 0; }}
@@ -661,11 +693,11 @@ def main() -> None:
 
 def _clear_trip() -> None:
     """Button callback: forget the start and end, the demo trip choice and
-    what's typed in the search boxes."""
+    what's in the search boxes."""
     st.session_state["start"] = st.session_state["end"] = None
     st.session_state["start_label"] = st.session_state["end_label"] = None
-    st.session_state["from_text"] = st.session_state["to_text"] = ""
     st.session_state["preset"] = NO_PRESET
+    _refill_search_boxes()
 
 
 if __name__ == "__main__":

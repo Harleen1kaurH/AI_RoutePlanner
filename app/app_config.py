@@ -37,32 +37,43 @@ PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
 }
 NO_PRESET: str = "None (use the search boxes)"
 
-# Address search (OpenStreetMap's Nominatim, through geopy). Its usage policy
-# asks for a name that identifies the app and at most one search per second.
+# Address search with suggestions while typing. It uses Photon
+# (photon.komoot.io), a free search service for OpenStreetMap data that is
+# built for search-as-you-type and tolerates partial names and typos.
+# (Nominatim, the other free OpenStreetMap search, forbids suggestions while
+# typing.) Photon's terms: use it fairly, heavy use gets throttled. So we only
+# search after MIN_SEARCH_LETTERS letters, wait SEARCH_DEBOUNCE_MS after the
+# last key press, and remember every answer.
 GEOCODER_APP_NAME: str = "comp3106"
 SEARCH_TIMEOUT_S: float = 10.0
-# Only places inside the study area are returned (lon/lat box from config).
+MIN_SEARCH_LETTERS: int = 3
+SEARCH_DEBOUNCE_MS: int = 300
+SEARCH_SUGGESTIONS: int = 6        # how many places the dropdown lists
+# Only places inside the study area (lon/lat box from config); places near
+# downtown (MAP_START_CENTRE) come first.
 _WEST, _SOUTH, _EAST, _NORTH = config.STUDY_BBOX_LATLON
-SEARCH_VIEWBOX: tuple[tuple[float, float], tuple[float, float]] = ((_NORTH, _WEST), (_SOUTH, _EAST))
+SEARCH_BBOX: tuple[tuple[float, float], tuple[float, float]] = ((_SOUTH, _WEST), (_NORTH, _EAST))
 
 # How many fake incidents one click on the map adds at the nearest
 # intersection (passed to routing.add_incident). Click again to add more.
 INCIDENTS_PER_CLICK: int = 1
 
 # Name and colour of each path, as shown on the page (table headings, legend,
-# map tooltips). The keys are the team's (routing.user_routes). Bright
-# shades, so they show on the dark map; Best Lit is also dashed.
+# map tooltips). The keys are the team's (routing.user_routes). All solid lines:
+#   Shortest     blue   (blue means fast)
+#   Fewest Past  green  (green means safe)
+#   Best Lit     yellow (the colour of street light)
 PATH_STYLE: dict[PathName, tuple[str, str]] = {
-    "shortest": ("Shortest Path", "#22C55E"),                       # green
-    "fewest_incidents": ("Fewest Past Incidents Path", "#F59E0B"),  # orange
-    "best_lit": ("Best Lit Path", "#3B82F6"),                       # blue, dashed
+    "shortest": ("Shortest Path", "#3B82F6"),                       # blue
+    "fewest_incidents": ("Fewest Past Incidents Path", "#22C55E"),  # green
+    "best_lit": ("Best Lit Path", "#FACC15"),                       # yellow
 }
-# Line width and dash for each path. Drawn widest first, so where paths
+# Line width of each path, in pixels. Drawn widest first, so where paths
 # share streets all of them stay visible (a thin line on top of a wide one).
-PATH_LINE: dict[PathName, tuple[int, str | None]] = {
-    "shortest": (8, None),
-    "fewest_incidents": (5, None),
-    "best_lit": (3, "8 6"),          # dashed
+PATH_WIDTH: dict[PathName, int] = {
+    "shortest": 8,
+    "fewest_incidents": 5,
+    "best_lit": 3,
 }
 MAP_HEIGHT_PX: int = 620
 
@@ -79,3 +90,19 @@ EYEBROW: str = "Safer cities. Brighter nights."       # small gold line above th
 # (server.enableStaticServing in .streamlit/config.toml).
 BACKGROUND_URL: str = "app/static/midnight_gold_background.png"
 GOLD: str = "#E7B85C"
+
+# Colours of the From/To suggestion boxes, to match the dark theme in
+# .streamlit/config.toml (the boxes draw themselves, so they need their own).
+SEARCHBOX_STYLE: dict = {
+    "searchbox": {
+        "control": {"backgroundColor": "#131C2C", "borderColor": "#2A3448"},
+        "input": {"color": "#E9E4DA"},
+        "singleValue": {"color": "#E9E4DA"},
+        "placeholder": {"color": "#8A93A6"},
+        "menuList": {"backgroundColor": "#131C2C"},
+        "option": {"color": "#E9E4DA", "backgroundColor": "#131C2C", "highlightColor": "#22304A"},
+        "optionEmpty": "hidden",     # no "No options" flash while suggestions load
+    },
+    "clear": {"clearable": "always", "fill": "#8A93A6", "stroke": "#8A93A6"},
+    "dropdown": {"fill": "#8A93A6"},
+}
