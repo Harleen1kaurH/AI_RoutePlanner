@@ -3,25 +3,22 @@
 Owner: UI person
 
 Run:  streamlit run app/streamlit_app.py
-Needs: street_graph_demo.graphml (Phase 2, cut-off config.DEMO_CUTOFF) and
-       node_risk_demo.parquet (Phase 3), made from the same street map.
-       Without the ML file the app still runs: routing.user_routes then uses
-       past crime counts in place of the ML risk, and the sidebar says so.
+Settings: app/app_config.py (demo trips, path names and colours, ...) and
+          .streamlit/config.toml (colours and fonts).
 
-What the page does:
+What the page does - 
   - The user types a start and a destination (or picks a demo trip).
   - The team's three paths are drawn: Shortest, Fewest past incidents and
     Best lit (routing.user_routes), with a table and one sentence per path.
   - A click on the map adds a fake incident at the nearest corner, and the
     paths that avoid incidents re-route around it; "Reset incidents" undoes it.
 
-How a Streamlit page works: every time the user clicks or presses a button,
+Process - every time the user clicks or presses a button,
 this whole file runs again from the top. What this visitor has chosen (start,
 end, the addresses found) lives in st.session_state, which survives re-runs.
 Anything slow (the street graph) is loaded once with @st.cache_resource and shared.
 
-The whole study area is loaded (about 104,000 intersections), and the map opens
-on downtown. The first start takes about 25 seconds; after that, about 3.
+The whole study area is loaded (about 104,000 intersections).
 """
 
 from __future__ import annotations
@@ -44,75 +41,11 @@ from streamlit_folium import st_folium
 from saferoutes import config, evaluation, routing, street_graph
 from saferoutes.routing import Route, Weights
 
-# The three user paths, keyed as in routing.user_routes.
-PathName = str   # "shortest", "fewest_incidents" or "best_lit"
-
-# ---------------------------------------------------------------------------
-# Settings for the page
-# ---------------------------------------------------------------------------
-# A copy of the demo graph in Python's own fast format. Made automatically the
-# first time the app runs, and remade whenever the .graphml file is newer.
-# It sits in data/processed/, so Git ignores it.
-GRAPH_CACHE: Path = config.STREET_GRAPH_DEMO.with_suffix(".pickle")
-
-# Where the map opens (downtown Ottawa, latitude/longitude) and how far in.
-MAP_START_CENTRE: tuple[float, float] = (45.4231, -75.6950)
-MAP_START_ZOOM: int = 15
-
-# Ready-made demo trips: name -> ((start lat, lon), (end lat, lon)).
-# Picked by trying trips between well-known places. Re-checked with the
-# team's three paths (Dec 6 data): on each, "Fewest past incidents" and
-# "Best lit" clearly differ from the shortest and stay within the 25% detour.
-PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
-    "Carleton University → Lansdowne Park": ((45.3876, -75.6960), (45.3986, -75.6838)),
-    "Chinatown → uOttawa": ((45.4110, -75.7060), (45.4246, -75.6860)),
-    "LeBreton Flats → Sandy Hill": ((45.4140, -75.7160), (45.4230, -75.6800)),
-    "Ottawa Train Station → Vanier": ((45.4166, -75.6517), (45.4365, -75.6620)),
-}
-NO_PRESET: str = "None (use the search boxes)"
-
-# Address search (OpenStreetMap's Nominatim, through geopy). Its usage policy
-# asks for a name that identifies the app and at most one search per second.
-GEOCODER_APP_NAME: str = "comp3106-safer-night-routes-ottawa"
-SEARCH_TIMEOUT_S: float = 10.0
-# Only places inside the study area are returned (lon/lat box from config).
-_WEST, _SOUTH, _EAST, _NORTH = config.STUDY_BBOX_LATLON
-SEARCH_VIEWBOX: tuple[tuple[float, float], tuple[float, float]] = ((_NORTH, _WEST), (_SOUTH, _EAST))
-
-# How many fake incidents one click on the map adds at the nearest
-# intersection (passed to routing.add_incident). Click again to add more.
-INCIDENTS_PER_CLICK: int = 1
-
-# Name and colour of each path, as shown on the page (table headings, legend,
-# map tooltips). The keys are the team's (routing.user_routes). Bright
-# shades, so they show on the dark map; Best Lit is also dashed.
-PATH_STYLE: dict[PathName, tuple[str, str]] = {
-    "shortest": ("Shortest Path", "#22C55E"),                       # green
-    "fewest_incidents": ("Fewest Past Incidents Path", "#F59E0B"),  # orange
-    "best_lit": ("Best Lit Path", "#3B82F6"),                       # blue, dashed
-}
-# Line width and dash for each path. Drawn widest first, so where paths
-# share streets all of them stay visible (a thin line on top of a wide one).
-PATH_LINE: dict[PathName, tuple[int, str | None]] = {
-    "shortest": (8, None),
-    "fewest_incidents": (5, None),
-    "best_lit": (3, "8 6"),          # dashed
-}
-MAP_HEIGHT_PX: int = 620
-
-# The OpenStreetMap tiles are turned into a dark map to match the page: a CSS
-# filter on the tiles only. invert() makes light streets dark; hue-rotate()
-# turns the inverted colours back (water blue again, not orange); saturate()
-# and brightness() keep it calm, so the coloured paths and markers stand out.
-TILE_FILTER: str = "invert(100%) hue-rotate(180deg) saturate(0.35) brightness(0.9) contrast(0.9)"
-
-# ---------- Page look (see also .streamlit/config.toml for colours and fonts) ----------
-APP_NAME: str = "Ottawa SafeWalk"
-EYEBROW: str = "Safer cities. Brighter nights."       # small gold line above the title
-# The team's background picture, unchanged. Served from app/static/
-# (server.enableStaticServing in .streamlit/config.toml).
-BACKGROUND_URL: str = "app/static/midnight_gold_background.png"
-GOLD: str = "#E7B85C"
+from app_config import (   # the page's settings (app/app_config.py)
+    PathName, GRAPH_CACHE, MAP_START_CENTRE, MAP_START_ZOOM, PRESET_TRIPS, NO_PRESET,
+    GEOCODER_APP_NAME, SEARCH_TIMEOUT_S, SEARCH_VIEWBOX, INCIDENTS_PER_CLICK, PATH_STYLE,
+    PATH_LINE, MAP_HEIGHT_PX, TILE_FILTER, APP_NAME, EYEBROW, BACKGROUND_URL, GOLD,
+)
 
 
 @dataclass
@@ -120,26 +53,21 @@ class DemoData:
     """Everything the page needs, loaded once."""
 
     G: nx.MultiDiGraph                 # street graph with all safety numbers
-    node_risk: pd.DataFrame | None     # ML risk per intersection; None if it couldn't be loaded
+    has_model: bool                    # True when the ML risk is on the streets (model_risk_score)
     model_note: str = ""               # why the ML risk is off, shown on the page
 
-    # Fake incidents (section 5). Kept here, not in st.session_state, because
+    # Fake incidents. Kept here, not in st.session_state, because
     # they change the shared graph: if the page is refreshed mid-demo, the
     # graph still has them, so the list and the undo values must survive too.
     incidents: list[int] = field(default_factory=list)   # intersections, in the order added
     saved_edges: dict[tuple[int, int, int], dict[str, float]] = field(default_factory=dict)
     #   (u, v, key) of a changed street -> its crime numbers before any incident
 
-    @property
-    def has_model(self) -> bool:
-        """True when the ML risk is on the streets (model_risk_score)."""
-        return self.node_risk is not None
-
 
 # ---------------------------------------------------------------------------
 # 1. Loading
-# ---------------------------------------------------------------------------
-@st.cache_resource(show_spinner="Loading the Ottawa street map (about a minute the first time)...")
+
+@st.cache_resource(show_spinner="Loading the Ottawa street map (about 25 seconds the first time)...")
 def load_resources() -> DemoData:
     """Load the graph and put the ML risk on its streets, once.
 
@@ -148,8 +76,7 @@ def load_resources() -> DemoData:
     """
     G = _load_graph(config.STREET_GRAPH_DEMO, GRAPH_CACHE)
 
-    # Safety check: the demo must use the graph built for DEMO_CUTOFF,
-    # not the evaluation one.
+    # Safety check: the demo must use the graph built for DEMO_CUTOFF, not the evaluation one.
     if G.graph.get("crime_cutoff") != str(config.DEMO_CUTOFF):
         raise ValueError(
             f"{config.STREET_GRAPH_DEMO.name} has crime cut-off {G.graph.get('crime_cutoff')}, "
@@ -157,27 +84,19 @@ def load_resources() -> DemoData:
         )
 
     # The user paths use the ML risk (config.USER_CRIME_SOURCE). It is read
-    # with the team's read_node_table, which refuses a file made from a
-    # different street map (its node IDs would point at the wrong corners).
-    # If the file is missing or doesn't fit, the app still runs: user_routes
+    # with the team's read_node_table. If the file is missing or doesn't fit, the app still runs, user_routes
     # falls back to past crime counts, and the sidebar shows why.
-    node_risk, model_note = None, ""
     try:
         node_risk = street_graph.read_node_table(config.NODE_RISK_DEMO, G)
         routing.attach_model_risk(G, node_risk)   # adds model_risk_score to every street
     except (FileNotFoundError, ValueError, KeyError) as error:
-        node_risk = None
-        model_note = f"ML risk not loaded, so the paths use past crime counts. ({error})"
-
-    return DemoData(G=G, node_risk=node_risk, model_note=model_note)
+        return DemoData(G=G, has_model=False,
+                        model_note=f"ML risk not loaded, so the paths use past crime counts. ({error})")
+    return DemoData(G=G, has_model=True)
 
 
 def _load_graph(graphml_path: Path, cache_path: Path) -> nx.MultiDiGraph:
     """Read the graph from the fast copy if it's up to date, else from GraphML.
-
-    GraphML is text, so reading 337,000 streets takes about a minute. A pickle
-    is Python's own binary format and loads in seconds. We only trust the
-    pickle if it is newer than the GraphML, so rebuilding Phase 2 is picked up.
     """
     if not graphml_path.exists():
         raise FileNotFoundError(
@@ -186,17 +105,17 @@ def _load_graph(graphml_path: Path, cache_path: Path) -> nx.MultiDiGraph:
 
     if cache_path.exists() and cache_path.stat().st_mtime >= graphml_path.stat().st_mtime:
         with open(cache_path, "rb") as file:
-            return pickle.load(file)
+            return pickle.load(file)            #  A pickle is Python's own binary format and loads in seconds 
 
-    G = street_graph.load_graph(graphml_path)     # Phase 2's loader: restores number types
+    G = street_graph.load_graph(graphml_path)   # Phase 2's loader: restores number types
     with open(cache_path, "wb") as file:
         pickle.dump(G, file, protocol=pickle.HIGHEST_PROTOCOL)
     return G
 
 
 # ---------------------------------------------------------------------------
-# Coordinates: the map speaks latitude/longitude, the graph speaks metres
-# ---------------------------------------------------------------------------
+# Coordinates: convert latitude/longitude to metres
+
 # always_xy=True means "x first": (longitude, latitude) and (x, y).
 _LATLON_TO_METRES = Transformer.from_crs(config.CRS_LATLON, config.CRS_METRES, always_xy=True)
 _METRES_TO_LATLON = Transformer.from_crs(config.CRS_METRES, config.CRS_LATLON, always_xy=True)
@@ -225,7 +144,7 @@ def snap_to_node(G: nx.MultiDiGraph, lat: float, lon: float) -> int:
 
 # ---------------------------------------------------------------------------
 # 2. Page state (what survives a re-run)
-# ---------------------------------------------------------------------------
+
 # What this visitor's page remembers between re-runs, and its starting value.
 STATE_DEFAULTS: dict[str, object] = {
     "start": None,        # start intersection (node id), None until chosen
@@ -256,12 +175,11 @@ def current_trip() -> tuple[int, int] | None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Demo trips (sidebar dropdown)
-# ---------------------------------------------------------------------------
+# 3. Demo trips 
+
 def preset_trip_picker(G: nx.MultiDiGraph) -> None:
     """Sidebar dropdown of ready-made demo trips. Picking one sets the start
-    and end in st.session_state. They work without internet, so the demo
-    doesn't depend on the address search."""
+    and end in st.session_state."""
     st.sidebar.selectbox(
         ":material/map: Demo trip",
         [NO_PRESET, *PRESET_TRIPS],
@@ -272,8 +190,7 @@ def preset_trip_picker(G: nx.MultiDiGraph) -> None:
 
 
 def _apply_preset(G: nx.MultiDiGraph) -> None:
-    """Dropdown callback: snap the chosen trip's two places to intersections,
-    and show the two place names in the search boxes."""
+    """snap the chosen trip's two places to intersections, and show the two place names in the search boxes."""
     choice = st.session_state["preset"]
     if choice == NO_PRESET:
         return                         # keep the current trip
@@ -287,7 +204,7 @@ def _apply_preset(G: nx.MultiDiGraph) -> None:
 
 # ---------------------------------------------------------------------------
 # 4. Searching for the start and the destination
-# ---------------------------------------------------------------------------
+
 @st.cache_resource
 def _geocoder():
     """OpenStreetMap's address search, wrapped so that searches are at least
@@ -314,8 +231,8 @@ def find_place(query: str) -> tuple[float, float, str] | None:
 
 
 def search_boxes(G: nx.MultiDiGraph) -> None:
-    """"From" and "To" boxes and a "Find routes" button, at the top of the
-    sidebar (one above the other, as the sidebar is narrow).
+    """ "From" and "To" boxes and a "Find routes" button, at the top of the
+    sidebar.
 
     They sit in a form, so typing doesn't re-run the page: nothing happens
     until the button is pressed. The search runs in the button's callback,
@@ -337,9 +254,8 @@ def search_boxes(G: nx.MultiDiGraph) -> None:
 
 
 def _search_trip(G: nx.MultiDiGraph) -> None:
-    """Button callback: look up both places, snap each to an intersection and
-    make them the new trip. Any problem is left in st.session_state["message"]
-    and the old trip is kept."""
+    """Button callback - look up both places, snap each to an intersection and
+    make them the new trip. """
     queries = {"start": st.session_state["from_text"].strip(),
                "end": st.session_state["to_text"].strip()}
     if not all(queries.values()):
@@ -391,9 +307,7 @@ def snap_point(G: nx.MultiDiGraph, lat: float, lon: float) -> int | None:
 
 # ---------------------------------------------------------------------------
 # 5. Clicking on the map: fake incidents
-#    (start and end come only from the search boxes or the demo trips, so a
-#    misclick can never move them)
-# ---------------------------------------------------------------------------
+
 TOO_FAR_MESSAGE: str = (
     f"No street within {config.ROUTE_SNAP_MAX_M:.0f} m of that click. Click closer to a street."
 )
@@ -453,16 +367,13 @@ def reset_incidents(data: DemoData) -> None:
 
 # ---------------------------------------------------------------------------
 # 6. The three paths and their numbers
-# ---------------------------------------------------------------------------
+
 def compute_paths(data: DemoData, source: int, target: int) -> dict[PathName, Route]:
     """The team's three user paths, keyed "shortest", "fewest_incidents",
-    "best_lit" (routing.user_routes, with the team's frozen weights).
-    Raises nx.NetworkXNoPath if there is no route.
+    "best_lit" 
 
-    Streamlit re-runs the page for every click, even ones that don't change
-    the trip. A* over the whole city takes a moment, so the last answer is
-    kept in st.session_state and reused while the trip and the fake
-    incidents are the same.
+    Streamlit re-runs the page for every click A* over the whole city takes a moment, so the last answer is
+    kept in st.session_state and reused while the trip and the fake incidents are the same.
     """
     question = (source, target, tuple(data.incidents), data.has_model)
     saved = st.session_state.get("route_cache")
@@ -505,8 +416,7 @@ def path_table(routes: dict[PathName, Route], described: dict[PathName, dict]) -
 
 def path_summaries_html(routes: dict[PathName, Route], described: dict[PathName, dict]) -> str:
     """The legend and the team's sentence for each path, as one list: a colour
-    swatch matching the map, the path's name, then its sentence
-    (routing.describe_user_routes, e.g. "... for 7% more walking (+194 m).")."""
+    swatch matching the map, the path's name, then its sentence"""
     items = []
     for name in routes:
         label, colour = PATH_STYLE[name]
@@ -522,18 +432,15 @@ def path_summaries_html(routes: dict[PathName, Route], described: dict[PathName,
 
 # ---------------------------------------------------------------------------
 # 7. Drawing the map, and the page layout
-# ---------------------------------------------------------------------------
+
 def base_map() -> folium.Map:
     """The background map. It is built the same way on every run, so the
     map widget keeps the user's pan and zoom; only the layer from
     draw_paths changes.
 
     The OpenStreetMap tiles get the class "muted-tiles", and a small style
-    rule turns them dark (TILE_FILTER). Only the tiles: the paths and markers
-    sit on other layers, so they keep their colours. The same style block
-    gives the zoom buttons, scale bar and credit line the page's dark colours
-    (they are inside the map's own frame, so the page's style can't reach them).
-    """
+    rule turns them dark (TILE_FILTER). """
+
     m = folium.Map(location=MAP_START_CENTRE, zoom_start=MAP_START_ZOOM,
                    tiles=None, control_scale=True)
     folium.TileLayer("OpenStreetMap", class_name="muted-tiles").add_to(m)
@@ -546,7 +453,7 @@ def base_map() -> folium.Map:
         .leaflet-control-scale-line {{ background: rgba(11, 17, 28, 0.75); color: #E9E4DA;
                                        border-color: #E9E4DA; }}
         .leaflet-control-attribution {{ background: rgba(11, 17, 28, 0.75) !important; color: #B9B3A8; }}
-        .leaflet-control-attribution a {{ color: #E7B85C; }}
+        .leaflet-control-attribution a {{ color: {GOLD}; }}
     </style>"""))
     return m
 
@@ -569,7 +476,7 @@ def draw_paths(data: DemoData, routes: dict[PathName, Route]) -> folium.FeatureG
         ).add_to(layer)
 
     # Start and end markers.
-    # Icons are Font Awesome ("fa"): folium 1.0 no longer ships the old default set.
+    # Icons are Font Awesome ("fa"):
     for key, label, colour, icon in [("start", "Start", "green", "play"), ("end", "End", "red", "flag")]:
         node = st.session_state[key]
         if node is not None:
@@ -663,7 +570,7 @@ SHIELD_SVG: str = (
     '<svg width="30" height="34" viewBox="0 0 30 34" xmlns="http://www.w3.org/2000/svg">'
     '<path d="M15 1.5 L27.5 6 V16 C27.5 24 22 29.5 15 32.5 C8 29.5 2.5 24 2.5 16 V6 Z" '
     f'fill="#0B111C" stroke="{GOLD}" stroke-width="2.2"/>'
-    '<path d="M15 6 L23 9 V16 C23 21.5 19.6 25.6 15 27.9 Z" fill="#E7B85C"/>'
+    f'<path d="M15 6 L23 9 V16 C23 21.5 19.6 25.6 15 27.9 Z" fill="{GOLD}"/>'
     '</svg>'
 )
 
