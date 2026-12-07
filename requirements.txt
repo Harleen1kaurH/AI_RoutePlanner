@@ -20,6 +20,7 @@ matplotlib>=3.8
 streamlit>=1.30
 folium>=0.15
 streamlit-folium>=0.17
+geopy>=2.4             # address search boxes in the app (OpenStreetMap Nominatim)
 
 # Tests
 pytest>=7.4

@@ -28,6 +28,9 @@ import folium
 import networkx as nx
 import pandas as pd
 import streamlit as st
+from geopy.exc import GeopyError
+from geopy.extra.rate_limiter import RateLimiter
+from geopy.geocoders import Nominatim
 from pyproj import Transformer
 from streamlit_folium import st_folium
 
@@ -59,7 +62,15 @@ PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
     "LeBreton Flats → Sandy Hill": ((45.4140, -75.7160), (45.4230, -75.6800)),
     "Ottawa Train Station → Vanier": ((45.4166, -75.6517), (45.4365, -75.6620)),
 }
-NO_PRESET: str = "None (click on the map)"
+NO_PRESET: str = "None (use the search boxes)"
+
+# Address search (OpenStreetMap's Nominatim, through geopy). Its usage policy
+# asks for a name that identifies the app and at most one search per second.
+GEOCODER_APP_NAME: str = "comp3106-safer-night-routes-ottawa"
+SEARCH_TIMEOUT_S: float = 10.0
+# Only places inside the study area are returned (lon/lat box from config).
+_WEST, _SOUTH, _EAST, _NORTH = config.STUDY_BBOX_LATLON
+SEARCH_VIEWBOX: tuple[tuple[float, float], tuple[float, float]] = ((_NORTH, _WEST), (_SOUTH, _EAST))
 
 # How many night crimes one "Add incident" click adds at an intersection.
 # Click the same spot again to add more.
@@ -203,6 +214,8 @@ STATE_DEFAULTS: dict[str, object] = {
     "end": None,          # end intersection (node id), None until chosen
     "mode": "pick",       # what a map click does: "pick" start/end, or "incident"
     "last_click": None,   # (lat, lon) of the click already handled
+    "start_label": None,  # address the search found for the start, shown under the boxes
+    "end_label": None,    # same for the end
 }
 
 
@@ -238,13 +251,106 @@ def preset_trip_picker(G: nx.MultiDiGraph) -> None:
 
 
 def _apply_preset(G: nx.MultiDiGraph) -> None:
-    """Dropdown callback: snap the chosen trip's two places to intersections."""
+    """Dropdown callback: snap the chosen trip's two places to intersections,
+    and show the two place names in the search boxes."""
     choice = st.session_state["preset"]
     if choice == NO_PRESET:
-        return                         # keep whatever the user clicked
+        return                         # keep the current trip
     (start_lat, start_lon), (end_lat, end_lon) = PRESET_TRIPS[choice]
     st.session_state["start"] = snap_to_node(G, start_lat, start_lon)
     st.session_state["end"] = snap_to_node(G, end_lat, end_lon)
+    start_name, end_name = choice.split(" → ")
+    st.session_state["from_text"], st.session_state["to_text"] = start_name, end_name
+    st.session_state["start_label"], st.session_state["end_label"] = start_name, end_name
+
+
+# ---------------------------------------------------------------------------
+# 3b. Searching for the start and the destination
+# ---------------------------------------------------------------------------
+@st.cache_resource
+def _geocoder():
+    """OpenStreetMap's address search, wrapped so that searches are at least
+    one second apart (Nominatim's usage policy). Made once and shared."""
+    nominatim = Nominatim(user_agent=GEOCODER_APP_NAME, timeout=SEARCH_TIMEOUT_S)
+    return RateLimiter(nominatim.geocode, min_delay_seconds=1.0, max_retries=1,
+                       swallow_exceptions=False)
+
+
+@st.cache_data(show_spinner=False, max_entries=500)
+def find_place(query: str) -> tuple[float, float, str] | None:
+    """(lat, lon, address found) for a typed place, or None if nothing in the
+    study area matches. Raises geopy's GeopyError if the search service
+    can't be reached (no internet, timeout).
+
+    @st.cache_data remembers each answer, so the same text is never looked
+    up twice (fast, and kind to the free service).
+    """
+    location = _geocoder()(query, exactly_one=True, country_codes="ca",
+                           viewbox=SEARCH_VIEWBOX, bounded=True)
+    if location is None:
+        return None
+    return location.latitude, location.longitude, location.address
+
+
+def search_boxes(G: nx.MultiDiGraph) -> None:
+    """"From" and "To" boxes and a "Find routes" button.
+
+    They sit in a form, so typing doesn't re-run the page: nothing happens
+    until the button is pressed. The search runs in the button's callback,
+    before the page re-runs, so the new trip shows straight away.
+    """
+    with st.form("search"):
+        from_column, to_column = st.columns(2)
+        from_column.text_input("From", key="from_text", placeholder="e.g. Rideau Centre")
+        to_column.text_input("To", key="to_text", placeholder="e.g. 200 Lees Ave")
+        st.form_submit_button("Find routes", on_click=_search_trip, args=(G,), type="primary")
+
+    if st.session_state["start_label"] and st.session_state["end_label"]:
+        st.caption(f"From: {st.session_state['start_label']}  \nTo: {st.session_state['end_label']}")
+
+
+def _search_trip(G: nx.MultiDiGraph) -> None:
+    """Button callback: look up both places, snap each to an intersection and
+    make them the new trip. Any problem is left in st.session_state["message"]
+    and the old trip is kept."""
+    queries = {"start": st.session_state["from_text"].strip(),
+               "end": st.session_state["to_text"].strip()}
+    if not all(queries.values()):
+        st.session_state["message"] = "Type both a start and a destination."
+        return
+
+    found = {}
+    for which, query in queries.items():
+        try:
+            place = find_place(query)
+        except GeopyError:
+            st.session_state["message"] = (
+                "The address search isn't reachable right now (no internet?). "
+                "Pick a demo trip in the sidebar instead.")
+            return
+        if place is None:
+            st.session_state["message"] = f"Couldn't find \"{query}\" in Ottawa. Try a fuller address."
+            return
+        lat, lon, address = place
+        node = snap_click(G, lat, lon)
+        if node is None:
+            st.session_state["message"] = f'"{query}" is outside the map. Try a place in Ottawa.'
+            return
+        found[which] = (node, _short_address(address))
+
+    if found["start"][0] == found["end"][0]:
+        st.session_state["message"] = "Start and destination are the same place. Try two different places."
+        return
+
+    st.session_state["start"], st.session_state["start_label"] = found["start"]
+    st.session_state["end"], st.session_state["end_label"] = found["end"]
+    st.session_state["preset"] = NO_PRESET      # the trip is the user's own now
+
+
+def _short_address(address: str, parts: int = 3) -> str:
+    """Nominatim's addresses are long ("Rideau Centre, 50, Rideau Street,
+    Byward Market, ..., Ontario, K1N 9J7, Canada"); keep the first few parts."""
+    return ", ".join(part.strip() for part in address.split(",")[:parts])
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +651,7 @@ def main() -> None:
 
     data = load_resources()
     init_state()
+    search_boxes(data.G)
 
     # ---- Sidebar ----------------------------------------------------------
     st.sidebar.radio("A click on the map will...", list(CLICK_MODES),
@@ -622,8 +729,11 @@ def main() -> None:
 
 
 def _clear_trip() -> None:
-    """Button callback: forget the start and end, and the demo trip choice."""
+    """Button callback: forget the start and end, the demo trip choice and
+    what's typed in the search boxes."""
     st.session_state["start"] = st.session_state["end"] = None
+    st.session_state["start_label"] = st.session_state["end_label"] = None
+    st.session_state["from_text"] = st.session_state["to_text"] = ""
     st.session_state["preset"] = NO_PRESET
 
 
