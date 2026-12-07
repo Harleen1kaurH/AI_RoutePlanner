@@ -1,4 +1,4 @@
-"""Phase 7: demo map.
+"""Phase 7: demo app.
 
 Owner: UI person
 
@@ -8,13 +8,20 @@ Needs: street_graph_demo.graphml (Phase 2, cut-off config.DEMO_CUTOFF) and
        Without the ML file the app still runs: routing.user_routes then uses
        past crime counts in place of the ML risk, and the sidebar says so.
 
-How a Streamlit page works: every time the user clicks or picks something, this
-whole file runs again from the top. What this visitor has chosen (start, end,
-click mode) lives in st.session_state, which survives re-runs. Anything slow
-(the street graph) is loaded once with @st.cache_resource and shared.
+What the page does:
+  - The user types a start and a destination (or picks a demo trip).
+  - The team's three paths are drawn: Shortest, Fewest past incidents and
+    Best lit (routing.user_routes), with a table and one sentence per path.
+  - A click on the map adds a fake incident at the nearest corner, and the
+    paths that avoid incidents re-route around it; "Reset incidents" undoes it.
+
+How a Streamlit page works: every time the user clicks or presses a button,
+this whole file runs again from the top. What this visitor has chosen (start,
+end, the addresses found) lives in st.session_state, which survives re-runs.
+Anything slow (the street graph) is loaded once with @st.cache_resource and shared.
 
 The whole study area is loaded (about 104,000 intersections), and the map opens
-on downtown. The first start takes about a minute; after that it's instant.
+on downtown. The first start takes about 25 seconds; after that, about 3.
 """
 
 from __future__ import annotations
@@ -34,8 +41,8 @@ from geopy.geocoders import Nominatim
 from pyproj import Transformer
 from streamlit_folium import st_folium
 
-from saferoutes import config, routing, street_graph
-from saferoutes.routing import Route
+from saferoutes import config, evaluation, routing, street_graph
+from saferoutes.routing import Route, Weights
 
 # The three user paths, keyed as in routing.user_routes.
 PathName = str   # "shortest", "fewest_incidents" or "best_lit"
@@ -72,29 +79,40 @@ SEARCH_TIMEOUT_S: float = 10.0
 _WEST, _SOUTH, _EAST, _NORTH = config.STUDY_BBOX_LATLON
 SEARCH_VIEWBOX: tuple[tuple[float, float], tuple[float, float]] = ((_NORTH, _WEST), (_SOUTH, _EAST))
 
-# How many night crimes one "Add incident" click adds at an intersection.
-# Click the same spot again to add more.
-FAKE_CRIMES_PER_INCIDENT: int = 1
+# How many fake incidents one click on the map adds at the nearest
+# intersection (passed to routing.add_incident). Click again to add more.
+INCIDENTS_PER_CLICK: int = 1
 
-# Name and colour of each path. Names come from the team's config;
-# colours are colour-blind-safe.
-ROUTE_STYLE: dict[PathName, tuple[str, str]] = {
-    "shortest": (config.USER_PATH_LABELS["shortest"], "#009E73"),                  # green
-    "fewest_incidents": (config.USER_PATH_LABELS["fewest_incidents"], "#0072B2"),  # blue
-    "best_lit": (config.USER_PATH_LABELS["best_lit"], "#E69F00"),                  # orange
+# Name and colour of each path, as shown on the page (table headings, legend,
+# map tooltips). The keys are the team's (routing.user_routes). Bright
+# shades, so they show on the dark map; Best Lit is also dashed.
+PATH_STYLE: dict[PathName, tuple[str, str]] = {
+    "shortest": ("Shortest Path", "#22C55E"),                       # green
+    "fewest_incidents": ("Fewest Past Incidents Path", "#F59E0B"),  # orange
+    "best_lit": ("Best Lit Path", "#3B82F6"),                       # blue, dashed
 }
 # Line width and dash for each path. Drawn widest first, so where paths
 # share streets all of them stay visible (a thin line on top of a wide one).
-ROUTE_LINE: dict[PathName, tuple[int, str | None]] = {
-    "shortest": (10, None),
-    "fewest_incidents": (6, None),
+PATH_LINE: dict[PathName, tuple[int, str | None]] = {
+    "shortest": (8, None),
+    "fewest_incidents": (5, None),
     "best_lit": (3, "8 6"),          # dashed
 }
 MAP_HEIGHT_PX: int = 620
-CLICK_MODES: dict[str, str] = {
-    "pick": "Pick start and end",
-    "incident": "Add a fake incident",
-}
+
+# The OpenStreetMap tiles are turned into a dark map to match the page: a CSS
+# filter on the tiles only. invert() makes light streets dark; hue-rotate()
+# turns the inverted colours back (water blue again, not orange); saturate()
+# and brightness() keep it calm, so the coloured paths and markers stand out.
+TILE_FILTER: str = "invert(100%) hue-rotate(180deg) saturate(0.35) brightness(0.9) contrast(0.9)"
+
+# ---------- Page look (see also .streamlit/config.toml for colours and fonts) ----------
+APP_NAME: str = "Ottawa SafeWalk"
+EYEBROW: str = "Safer cities. Brighter nights."       # small gold line above the title
+# The team's background picture, unchanged. Served from app/static/
+# (server.enableStaticServing in .streamlit/config.toml).
+BACKGROUND_URL: str = "app/static/midnight_gold_background.png"
+GOLD: str = "#E7B85C"
 
 
 @dataclass
@@ -105,12 +123,12 @@ class DemoData:
     node_risk: pd.DataFrame | None     # ML risk per intersection; None if it couldn't be loaded
     model_note: str = ""               # why the ML risk is off, shown on the page
 
-    # Fake incidents (function 5). Kept here, not in st.session_state, because
+    # Fake incidents (section 5). Kept here, not in st.session_state, because
     # they change the shared graph: if the page is refreshed mid-demo, the
     # graph still has them, so the list and the undo values must survive too.
     incidents: list[int] = field(default_factory=list)   # intersections, in the order added
-    saved_edges: dict[tuple[int, int, int], tuple[float, float]] = field(default_factory=dict)
-    #   (u, v, key) of a changed street -> its (past_crimes, crime_score) before any incident
+    saved_edges: dict[tuple[int, int, int], dict[str, float]] = field(default_factory=dict)
+    #   (u, v, key) of a changed street -> its crime numbers before any incident
 
     @property
     def has_model(self) -> bool:
@@ -212,7 +230,6 @@ def snap_to_node(G: nx.MultiDiGraph, lat: float, lon: float) -> int:
 STATE_DEFAULTS: dict[str, object] = {
     "start": None,        # start intersection (node id), None until chosen
     "end": None,          # end intersection (node id), None until chosen
-    "mode": "pick",       # what a map click does: "pick" start/end, or "incident"
     "last_click": None,   # (lat, lon) of the click already handled
     "start_label": None,  # address the search found for the start, shown under the boxes
     "end_label": None,    # same for the end
@@ -222,27 +239,31 @@ STATE_DEFAULTS: dict[str, object] = {
 def init_state() -> None:
     """Put the starting values into st.session_state on the first run.
 
-    Later runs skip keys that already exist, so the user's start, end and
-    mode are kept when the file re-runs after a click.
+    Later runs skip keys that already exist, so the user's start and end
+    are kept when the file re-runs after a click.
     """
     for key, value in STATE_DEFAULTS.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
 
+def current_trip() -> tuple[int, int] | None:
+    """(start node, end node) if both are chosen, else None."""
+    start, end = st.session_state["start"], st.session_state["end"]
+    if start is None or end is None:
+        return None
+    return start, end
+
+
 # ---------------------------------------------------------------------------
-# 3. Sidebar controls
+# 3. Demo trips (sidebar dropdown)
 # ---------------------------------------------------------------------------
 def preset_trip_picker(G: nx.MultiDiGraph) -> None:
     """Sidebar dropdown of ready-made demo trips. Picking one sets the start
-    and end in st.session_state, so the demo doesn't depend on lucky clicks."""
-    # A map click asked for the dropdown to go back to "None" (see pick_points).
-    # A widget's value can only be changed BEFORE it is drawn, so it's done here.
-    if st.session_state.pop("clear_preset", False):
-        st.session_state["preset"] = NO_PRESET
-
+    and end in st.session_state. They work without internet, so the demo
+    doesn't depend on the address search."""
     st.sidebar.selectbox(
-        "Demo trip",
+        ":material/map: Demo trip",
         [NO_PRESET, *PRESET_TRIPS],
         key="preset",
         on_change=_apply_preset,      # runs only when the choice changes
@@ -265,7 +286,7 @@ def _apply_preset(G: nx.MultiDiGraph) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3b. Searching for the start and the destination
+# 4. Searching for the start and the destination
 # ---------------------------------------------------------------------------
 @st.cache_resource
 def _geocoder():
@@ -293,20 +314,26 @@ def find_place(query: str) -> tuple[float, float, str] | None:
 
 
 def search_boxes(G: nx.MultiDiGraph) -> None:
-    """"From" and "To" boxes and a "Find routes" button.
+    """"From" and "To" boxes and a "Find routes" button, at the top of the
+    sidebar (one above the other, as the sidebar is narrow).
 
     They sit in a form, so typing doesn't re-run the page: nothing happens
     until the button is pressed. The search runs in the button's callback,
     before the page re-runs, so the new trip shows straight away.
     """
-    with st.form("search"):
-        from_column, to_column = st.columns(2)
-        from_column.text_input("From", key="from_text", placeholder="e.g. Rideau Centre")
-        to_column.text_input("To", key="to_text", placeholder="e.g. 200 Lees Ave")
-        st.form_submit_button("Find routes", on_click=_search_trip, args=(G,), type="primary")
+    with st.sidebar:
+        with st.form("search"):
+            st.text_input(":material/location_on: From", key="from_text", placeholder="e.g. Rideau Centre")
+            st.text_input(":material/location_on: To", key="to_text", placeholder="e.g. 200 Lees Ave")
+            st.form_submit_button("Find routes", on_click=_search_trip, args=(G,),
+                                  type="primary", icon=":material/search:", width="stretch")
 
-    if st.session_state["start_label"] and st.session_state["end_label"]:
-        st.caption(f"From: {st.session_state['start_label']}  \nTo: {st.session_state['end_label']}")
+        # The addresses the search found, when they say more than what was
+        # typed (a demo trip fills in its own place names, so nothing to add).
+        labels = (st.session_state["start_label"], st.session_state["end_label"])
+        typed = (st.session_state.get("from_text"), st.session_state.get("to_text"))
+        if all(labels) and labels != typed:
+            st.caption(f"From: {labels[0]}  \nTo: {labels[1]}")
 
 
 def _search_trip(G: nx.MultiDiGraph) -> None:
@@ -332,7 +359,7 @@ def _search_trip(G: nx.MultiDiGraph) -> None:
             st.session_state["message"] = f"Couldn't find \"{query}\" in Ottawa. Try a fuller address."
             return
         lat, lon, address = place
-        node = snap_click(G, lat, lon)
+        node = snap_point(G, lat, lon)
         if node is None:
             st.session_state["message"] = f'"{query}" is outside the map. Try a place in Ottawa.'
             return
@@ -353,15 +380,32 @@ def _short_address(address: str, parts: int = 3) -> str:
     return ", ".join(part.strip() for part in address.split(",")[:parts])
 
 
+def snap_point(G: nx.MultiDiGraph, lat: float, lon: float) -> int | None:
+    """The intersection for a searched or clicked point, or None if it's
+    outside the map (farther than config.ROUTE_SNAP_MAX_M from every street)."""
+    try:
+        return snap_to_node(G, lat, lon)
+    except ValueError:
+        return None
+
+
 # ---------------------------------------------------------------------------
-# 4. Clicking on the map
+# 5. Clicking on the map: fake incidents
+#    (start and end come only from the search boxes or the demo trips, so a
+#    misclick can never move them)
 # ---------------------------------------------------------------------------
+TOO_FAR_MESSAGE: str = (
+    f"No street within {config.ROUTE_SNAP_MAX_M:.0f} m of that click. Click closer to a street."
+)
+
+
 def read_new_click(map_output: dict | None) -> tuple[float, float] | None:
     """The (lat, lon) of a NEW click on the map, or None.
 
-    The map widget reports its last click on every re-run, not just once, so
-    picking a demo trip would "replay" the old click. We remember the click we
-    already handled in st.session_state["last_click"] and skip it.
+    The map widget reports its last click on every re-run, not just once. So
+    pressing any button afterwards (Reset, Find routes) would "replay" that
+    click and add the same incident again. We remember the click we already
+    handled in st.session_state["last_click"] and skip it.
     """
     clicked = (map_output or {}).get("last_clicked")
     if not clicked:
@@ -373,108 +417,44 @@ def read_new_click(map_output: dict | None) -> tuple[float, float] | None:
     return point
 
 
-TOO_FAR_MESSAGE: str = (
-    f"No street within {config.ROUTE_SNAP_MAX_M:.0f} m of that point. Choose a place closer to a street."
-)
+# The street numbers routing.add_incident changes, saved so Reset can undo them.
+INCIDENT_ATTRIBUTES: tuple[str, ...] = ("past_crimes", "crime_score", "model_risk_score")
 
 
-def snap_click(G: nx.MultiDiGraph, lat: float, lon: float) -> int | None:
-    """The intersection for a click, or None if it's outside the map
-    (farther than config.ROUTE_SNAP_MAX_M from every street)."""
-    try:
-        return snap_to_node(G, lat, lon)
-    except ValueError:
-        return None
-
-
-def pick_points(G: nx.MultiDiGraph, lat: float, lon: float) -> str | None:
-    """Handle one click in "pick start/end" mode: 1st click = start,
-    2nd = end, 3rd = a new start (the old trip is cleared).
-
-    The click is snapped to the nearest intersection with routing.nearest_node.
-    Returns a short message to show the user if the click was not used, else None.
-    """
-    node = snap_click(G, lat, lon)
-    if node is None:
-        return TOO_FAR_MESSAGE
-
-    state = st.session_state
-    if state["start"] is None or state["end"] is not None:
-        # No trip yet, or a full trip already: this click starts a new trip.
-        state["start"], state["end"] = node, None
-    elif node == state["start"]:
-        return "That's the start point. Click somewhere else for the end."
-    else:
-        state["end"] = node
-
-    # The trip is now the user's own, not a demo trip: reset the dropdown.
-    state["clear_preset"] = True
-    return None
-
-
-def current_trip() -> tuple[int, int] | None:
-    """(start node, end node) if both are chosen, else None."""
-    start, end = st.session_state["start"], st.session_state["end"]
-    if start is None or end is None:
-        return None
-    return start, end
-
-
-# ---------------------------------------------------------------------------
-# 5. Fake incidents
-# ---------------------------------------------------------------------------
 def add_incident(data: DemoData, node: int) -> None:
-    """Demo button: add one fake night crime at an intersection, raising the
-    crime numbers on its streets so the routes change. Edits data.G in place
-    and remembers the old values, so reset_incidents can undo it.
+    """A map click: record a fake incident at an intersection with the team's
+    routing.add_incident, so the paths that avoid crime re-route around it.
+    Edits data.G in place. The Shortest path never changes (it only uses length).
 
-    Same arithmetic as Phase 2 (street_graph.street_scores):
-        past_crimes = average of the street's two end intersections
-                      -> one more crime at one end adds 1/2
-                         (a loop street that starts and ends here adds 1)
-        crime_score = past_crimes / city average, capped at CRIME_SCORE_CAP
-    The city average is kept as Phase 2 saved it: one crime among ~337,000
-    streets barely moves it, and keeping it fixed means no other street changes.
-
-    Only Route 2 reacts. Route 3's model_risk_score is the model's prediction
-    made at DEMO_CUTOFF; a new crime would only change it after re-training.
-    The fake crime is NOT added to night_crimes, so "Past reports within 50 m"
-    stays real data.
+    routing.add_incident has no undo, so first we save the crime numbers of
+    every street it will change (the streets that start or end at this
+    intersection), the first time each one changes. reset_incidents puts them back.
     """
     G = data.G
-    average = G.graph["crime_score_average"]
-
-    # Every street that starts or ends at this intersection. A MultiDiGraph
-    # stores each direction (and each parallel street) as its own edge,
-    # identified by (u, v, key); the set removes a loop street counted twice.
     streets = set(G.in_edges(node, keys=True)) | set(G.out_edges(node, keys=True))
-
     for u, v, key in streets:
-        edge = G.edges[u, v, key]
-        # Remember the ORIGINAL values the first time this street changes.
         if (u, v, key) not in data.saved_edges:
-            data.saved_edges[(u, v, key)] = (edge["past_crimes"], edge["crime_score"])
+            edge = G.edges[u, v, key]
+            data.saved_edges[(u, v, key)] = {
+                name: edge[name] for name in INCIDENT_ATTRIBUTES if name in edge
+            }
 
-        ends_here = (u == node) + (v == node)            # 1 for a normal street, 2 for a loop
-        edge["past_crimes"] += FAKE_CRIMES_PER_INCIDENT * ends_here / 2
-        edge["crime_score"] = min(edge["past_crimes"] / average, config.CRIME_SCORE_CAP)
-
+    routing.add_incident(G, node, count=INCIDENTS_PER_CLICK)
     data.incidents.append(node)
 
 
 def reset_incidents(data: DemoData) -> None:
     """Undo every fake incident: put the saved street values back."""
-    for (u, v, key), (past_crimes, crime_score) in data.saved_edges.items():
-        edge = data.G.edges[u, v, key]
-        edge["past_crimes"], edge["crime_score"] = past_crimes, crime_score
+    for (u, v, key), saved in data.saved_edges.items():
+        data.G.edges[u, v, key].update(saved)
     data.saved_edges.clear()
     data.incidents.clear()
 
 
 # ---------------------------------------------------------------------------
-# 6. Routes and their numbers
+# 6. The three paths and their numbers
 # ---------------------------------------------------------------------------
-def compute_routes(data: DemoData, source: int, target: int) -> dict[PathName, Route]:
+def compute_paths(data: DemoData, source: int, target: int) -> dict[PathName, Route]:
     """The team's three user paths, keyed "shortest", "fewest_incidents",
     "best_lit" (routing.user_routes, with the team's frozen weights).
     Raises nx.NetworkXNoPath if there is no route.
@@ -496,16 +476,15 @@ def compute_routes(data: DemoData, source: int, target: int) -> dict[PathName, R
     return routes
 
 
-def route_stats(data: DemoData, routes: dict[PathName, Route]) -> pd.DataFrame:
-    """One row per path: length, extra % vs shortest, % lit, isolated metres
-    and past incidents. Flags paths longer than config.MAX_DETOUR_RATIO x the
-    shortest.
+def path_table(routes: dict[PathName, Route], described: dict[PathName, dict]) -> pd.DataFrame:
+    """One row per path: length, extra % vs shortest, past incidents, % lit
+    and isolated metres. A "Note" flags paths longer than
+    config.MAX_DETOUR_RATIO x the shortest.
 
-    The numbers are the team's (routing.describe_user_routes), so the app,
-    the sentence and the report use one definition. "Past incidents" = past
+    `described` is the team's routing.describe_user_routes, so the app, the
+    sentences and the report use one definition. "Past incidents" = past
     crimes at the corners the path passes (the streets' past_crimes).
     """
-    described = routing.describe_user_routes(data.G, routes)
     shortest_m = routes["shortest"].length_m
     rows = []
     for name, route in routes.items():
@@ -513,9 +492,9 @@ def route_stats(data: DemoData, routes: dict[PathName, Route]) -> pd.DataFrame:
         extra = route.length_m / shortest_m - 1 if shortest_m > 0 else 0.0
         too_long = route.length_m > config.MAX_DETOUR_RATIO * shortest_m
         rows.append({
-            "Path": ROUTE_STYLE[name][0],
+            "Path": PATH_STYLE[name][0],
             "Length (km)": round(stats["length_m"] / 1000, 2),
-            "Extra vs shortest": "—" if name == "shortest" else f"+{extra:.0%}",
+            "Extra distance travelled": "—" if name == "shortest" else f"+{extra:.0%}",
             "Past incidents": round(stats["past_crimes"]),
             "% lit": round(stats["pct_lit"]),
             "Isolated (m)": round(stats["isolated_m"]),
@@ -524,32 +503,69 @@ def route_stats(data: DemoData, routes: dict[PathName, Route]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("Path")
 
 
+def path_summaries_html(routes: dict[PathName, Route], described: dict[PathName, dict]) -> str:
+    """The legend and the team's sentence for each path, as one list: a colour
+    swatch matching the map, the path's name, then its sentence
+    (routing.describe_user_routes, e.g. "... for 7% more walking (+194 m).")."""
+    items = []
+    for name in routes:
+        label, colour = PATH_STYLE[name]
+        dashed = PATH_LINE[name][1] is not None
+        swatch = (f"border-top: 5px {'dashed' if dashed else 'solid'} {colour}; "
+                  "display: inline-block; width: 32px; margin-right: 8px; vertical-align: middle;")
+        items.append(
+            f"<div style='margin-bottom: 0.6em'><span style='{swatch}'></span><b>{label}</b><br>"
+            f"<span style='font-size: 0.9em'>{described[name]['sentence']}</span></div>"
+        )
+    return "".join(items)
+
+
 # ---------------------------------------------------------------------------
-# 7. Drawing
+# 7. Drawing the map, and the page layout
 # ---------------------------------------------------------------------------
 def base_map() -> folium.Map:
     """The background map. It is built the same way on every run, so the
     map widget keeps the user's pan and zoom; only the layer from
-    draw_routes changes."""
-    return folium.Map(location=MAP_START_CENTRE, zoom_start=MAP_START_ZOOM,
-                      tiles="OpenStreetMap", control_scale=True)
+    draw_paths changes.
+
+    The OpenStreetMap tiles get the class "muted-tiles", and a small style
+    rule turns them dark (TILE_FILTER). Only the tiles: the paths and markers
+    sit on other layers, so they keep their colours. The same style block
+    gives the zoom buttons, scale bar and credit line the page's dark colours
+    (they are inside the map's own frame, so the page's style can't reach them).
+    """
+    m = folium.Map(location=MAP_START_CENTRE, zoom_start=MAP_START_ZOOM,
+                   tiles=None, control_scale=True)
+    folium.TileLayer("OpenStreetMap", class_name="muted-tiles").add_to(m)
+    m.get_root().header.add_child(folium.Element(f"""<style>
+        .muted-tiles {{ filter: {TILE_FILTER}; }}
+        .leaflet-container {{ background: #0B111C; }}
+        /* zoom buttons, scale bar and credit line in the page's dark colours */
+        .leaflet-bar a {{ background: #131C2C; color: #E9E4DA; border-color: #2A3448; }}
+        .leaflet-bar a:hover {{ background: #1B2638; color: #FFFFFF; }}
+        .leaflet-control-scale-line {{ background: rgba(11, 17, 28, 0.75); color: #E9E4DA;
+                                       border-color: #E9E4DA; }}
+        .leaflet-control-attribution {{ background: rgba(11, 17, 28, 0.75) !important; color: #B9B3A8; }}
+        .leaflet-control-attribution a {{ color: #E7B85C; }}
+    </style>"""))
+    return m
 
 
-def draw_routes(data: DemoData, routes: dict[PathName, Route]) -> folium.FeatureGroup:
-    """Build the layer drawn on top of the map: the routes in their
-    ROUTE_STYLE colours (with a tooltip each), start and end markers and
-    fake incident markers. (The legend is in the table beside the map.)"""
-    layer = folium.FeatureGroup(name="Routes")
+def draw_paths(data: DemoData, routes: dict[PathName, Route]) -> folium.FeatureGroup:
+    """Build the layer drawn on top of the map: the paths in their PATH_STYLE
+    colours (with a tooltip each), start and end markers and fake incident
+    markers. (The legend is beside the map, with the table.)"""
+    layer = folium.FeatureGroup(name="Paths")
 
-    # Widest first (see ROUTE_LINE), so overlapping routes all stay visible.
-    for path in sorted(routes, key=lambda p: -ROUTE_LINE[p][0]):
-        route = routes[path]
-        name, colour = ROUTE_STYLE[path]
-        width, dash = ROUTE_LINE[path]
+    # Widest first (see PATH_LINE), so overlapping paths all stay visible.
+    for name in sorted(routes, key=lambda p: -PATH_LINE[p][0]):
+        route = routes[name]
+        label, colour = PATH_STYLE[name]
+        width, dash = PATH_LINE[name]
         folium.PolyLine(
-            route_latlon(data.G, route),
+            path_latlon(data.G, name, route),
             color=colour, weight=width, opacity=0.85, dash_array=dash,
-            tooltip=f"{name}: {route.length_m / 1000:.2f} km",
+            tooltip=f"{label}: {route.length_m / 1000:.2f} km",
         ).add_to(layer)
 
     # Start and end markers.
@@ -575,36 +591,22 @@ def node_latlon(G: nx.MultiDiGraph, node: int) -> tuple[float, float]:
     return to_latlon(G.nodes[node]["x"], G.nodes[node]["y"])
 
 
-def route_latlon(G: nx.MultiDiGraph, route: Route) -> list[tuple[float, float]]:
-    """The route as (lat, lon) points that follow the real street shapes.
-
-    A street's "geometry" holds its curve (in metres). Streets without one
-    are straight, so their two ends are enough. Where two intersections are
-    joined by several streets, the shortest is drawn.
-    """
-    xs: list[float] = []
-    ys: list[float] = []
-    for u, v in zip(route.nodes, route.nodes[1:]):
-        edge = min(G[u][v].values(), key=lambda e: e["length"])
-        if "geometry" in edge:
-            points = list(edge["geometry"].coords)
-            # The curve may be stored from v to u: flip it if it starts nearer v.
-            ux, uy = G.nodes[u]["x"], G.nodes[u]["y"]
-            vx, vy = G.nodes[v]["x"], G.nodes[v]["y"]
-            first_x, first_y = points[0]
-            if (first_x - ux) ** 2 + (first_y - uy) ** 2 > (first_x - vx) ** 2 + (first_y - vy) ** 2:
-                points.reverse()
-        else:
-            points = [(G.nodes[u]["x"], G.nodes[u]["y"]), (G.nodes[v]["x"], G.nodes[v]["y"])]
-        for x, y in points:
-            xs.append(x)
-            ys.append(y)
-    lons, lats = _METRES_TO_LATLON.transform(xs, ys)    # all points in one call: fast
-    return list(zip(lats, lons))
+def path_latlon(G: nx.MultiDiGraph, name: PathName, route: Route) -> list[list[tuple[float, float]]]:
+    """The path as (lat, lon) lines, one per street, following the real
+    street shapes. Uses the team's evaluation.route_line with the path's own
+    weights, so where two corners are joined by several streets, the one A*
+    actually chose is drawn. folium draws a list of lines as one path."""
+    weights = Weights() if name == "shortest" else routing.preset_weights(name, route.risk_source)
+    lines = []
+    for street in evaluation.route_line(G, route, weights).geoms:
+        xs, ys = street.xy
+        lons, lats = _METRES_TO_LATLON.transform(list(xs), list(ys))   # all points in one call
+        lines.append(list(zip(lats, lons)))
+    return lines
 
 
-def route_focus(G: nx.MultiDiGraph, routes: dict[PathName, Route]) -> tuple[tuple[float, float], int]:
-    """Map centre (lat, lon) and zoom level that show all the routes."""
+def path_focus(G: nx.MultiDiGraph, routes: dict[PathName, Route]) -> tuple[tuple[float, float], int]:
+    """Map centre (lat, lon) and zoom level that show all the paths."""
     nodes = {n for route in routes.values() for n in route.nodes}
     xs = [G.nodes[n]["x"] for n in nodes]
     ys = [G.nodes[n]["y"] for n in nodes]
@@ -615,54 +617,79 @@ def route_focus(G: nx.MultiDiGraph, routes: dict[PathName, Route]) -> tuple[tupl
     return centre, zoom
 
 
-def legend_html(routes: dict[PathName, Route]) -> str:
-    """A colour swatch and name for each route on the map."""
-    items = []
-    for path in routes:
-        name, colour = ROUTE_STYLE[path]
-        dashed = ROUTE_LINE[path][1] is not None
-        swatch = (f"border-top: 5px {'dashed' if dashed else 'solid'} {colour}; "
-                  "display: inline-block; width: 32px; margin-right: 8px; vertical-align: middle;")
-        items.append(f"<span style='{swatch}'></span>{name}")
-    return "<br>".join(items)
-
-
 def instruction() -> str:
     """One line telling the user what to do next."""
-    if st.session_state["mode"] == "incident":
-        return "Click near an intersection to add a fake night crime there. Route 2 will avoid it."
-    if st.session_state["start"] is None:
-        return "Click on the map to choose a **start**, or pick a demo trip in the sidebar."
-    if st.session_state["end"] is None:
-        return "Now click to choose the **end**."
-    return "Click again to start a new trip."
+    if st.session_state["start"] is None or st.session_state["end"] is None:
+        return "Search for a start and a destination, or pick a demo trip in the sidebar."
+    return ("Click on the map to add a fake incident at the nearest corner. "
+            "The paths that avoid incidents will re-route around it.")
+
+
+def page_style() -> None:
+    """The extra touches of the design that the theme file can't do: the
+    background picture, a see-through sidebar, the gold "Find routes" button,
+    rounded map corners, the brand line and the small capital-letter line.
+
+    Streamlit has no setting for these, so they are CSS rules aimed at
+    Streamlit's own element names (data-testid). If a future Streamlit renames
+    them, the page still works, it just loses that touch.
+    """
+    st.markdown(f"""<style>
+    .stApp {{
+        /* anchored top right: on screens narrower than the picture, only the
+           empty left side is cut off, never the Parliament and the moon */
+        background: #0B111C url("{BACKGROUND_URL}") right top / cover no-repeat fixed;
+    }}
+    [data-testid="stHeader"] {{ background: transparent; }}
+    [data-testid="stSidebar"] {{
+        background: rgba(8, 12, 22, 0.86);
+        border-right: 1px solid rgba(231, 184, 92, 0.14);
+    }}
+    [data-testid="stBaseButton-primaryFormSubmit"] {{
+        background: linear-gradient(180deg, #F3D28E 0%, #D7A243 100%);
+        color: #1B1406; border: none; font-weight: 600;
+    }}
+    [data-testid="stBaseButton-primaryFormSubmit"]:hover {{ filter: brightness(1.07); color: #1B1406; }}
+    iframe[title="streamlit_folium.st_folium"] {{ border-radius: 0.5rem; }}
+    .sw-brand {{ display: flex; align-items: center; gap: 0.65rem; font-family: Lora, serif;
+                 font-size: 1.45rem; font-weight: 600; color: #F2EBDD; margin: -2.2rem 0 1rem 0; }}
+    .sw-eyebrow {{ color: {GOLD}; letter-spacing: 0.32em; font-size: 0.78rem; text-transform: uppercase;
+                   margin-bottom: -1.4rem; }}
+    </style>""", unsafe_allow_html=True)
+
+
+# A simple shield with a gold outline and a half-filled inside: the brand mark.
+SHIELD_SVG: str = (
+    '<svg width="30" height="34" viewBox="0 0 30 34" xmlns="http://www.w3.org/2000/svg">'
+    '<path d="M15 1.5 L27.5 6 V16 C27.5 24 22 29.5 15 32.5 C8 29.5 2.5 24 2.5 16 V6 Z" '
+    f'fill="#0B111C" stroke="{GOLD}" stroke-width="2.2"/>'
+    '<path d="M15 6 L23 9 V16 C23 21.5 19.6 25.6 15 27.9 Z" fill="#E7B85C"/>'
+    '</svg>'
+)
 
 
 def main() -> None:
-    """Page layout: sidebar (mode, preset trip, resets) -> routes ->
-    map (clicks go to pick_points or add_incident) -> stats table."""
-    st.set_page_config(page_title="Safer night walking routes, Ottawa", layout="wide")
+    """Page layout: sidebar (search boxes, demo trips, resets) -> paths ->
+    map (a click adds a fake incident) beside the paths' summary and table."""
+    st.set_page_config(page_title=APP_NAME, layout="wide")
+    page_style()
+    st.sidebar.markdown(f'<div class="sw-brand">{SHIELD_SVG}{APP_NAME}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="sw-eyebrow">{EYEBROW}</div>', unsafe_allow_html=True)
     st.title("Safer night walking routes in Ottawa")
-    st.caption(
-        "Routes for walking at night (6 pm to 6 am). Safety numbers come from reported "
-        "crime, which reflects reporting and policing patterns, not true risk, and from "
-        "City-maintained street lights only."
-    )
 
     data = load_resources()
     init_state()
+    # ---- Sidebar: search at the top, then demo trips and resets -----------
     search_boxes(data.G)
-
-    # ---- Sidebar ----------------------------------------------------------
-    st.sidebar.radio("A click on the map will...", list(CLICK_MODES),
-                     format_func=CLICK_MODES.get, key="mode")
+    st.sidebar.divider()
     preset_trip_picker(data.G)
-    st.sidebar.button("Clear trip", on_click=_clear_trip)
+    st.sidebar.button("Clear trip", on_click=_clear_trip, icon=":material/delete:")
 
-    st.sidebar.subheader("Fake incidents")
-    st.sidebar.caption(f"{len(data.incidents)} added. They change Route 2 only.")
+    st.sidebar.divider()
+    st.sidebar.subheader(":material/warning: Fake incidents")
+    st.sidebar.caption(f"{len(data.incidents)} added. Click on the map to add one.")
     st.sidebar.button("Reset incidents", on_click=reset_incidents, args=(data,),
-                      disabled=not data.incidents)
+                      icon=":material/refresh:", disabled=not data.incidents)
     if data.model_note:
         st.sidebar.info(data.model_note)
 
@@ -671,8 +698,8 @@ def main() -> None:
     trip = current_trip()
     if trip is not None:
         try:
-            with st.spinner("Finding routes..."):
-                routes = compute_routes(data, *trip)
+            with st.spinner("Finding paths..."):
+                routes = compute_paths(data, *trip)
         except nx.NetworkXNoPath:
             st.warning("No walking route joins these two points. Try another end point.")
 
@@ -680,21 +707,21 @@ def main() -> None:
     # that the user's own panning and zooming are left alone.
     if routes and trip != st.session_state.get("focused_trip"):
         st.session_state["focused_trip"] = trip
-        st.session_state["map_focus"] = route_focus(data.G, routes)
+        st.session_state["map_focus"] = path_focus(data.G, routes)
     centre, zoom = st.session_state.get("map_focus", (MAP_START_CENTRE, MAP_START_ZOOM))
 
-    # A message left by the previous click (e.g. "too far from a street").
+    # A message left by the last click or search (e.g. "too far from a street").
     message = st.session_state.pop("message", None)
     if message:
         st.warning(message)
     st.markdown(instruction())
 
-    # ---- Map and table side by side --------------------------------------
+    # ---- Map beside the paths' summary and table -------------------------
     map_column, table_column = st.columns([3, 2])
-    with map_column:
+    with map_column, st.container(border=True):
         map_output = st_folium(
             base_map(),
-            feature_group_to_add=draw_routes(data, routes),
+            feature_group_to_add=draw_paths(data, routes),
             key="map",
             center=centre,
             zoom=zoom,
@@ -704,27 +731,24 @@ def main() -> None:
         )
     with table_column:
         if routes:
-            st.subheader("Compare the routes")
-            st.markdown(legend_html(routes), unsafe_allow_html=True)
-            stats = route_stats(data, routes)
-            if not stats["Note"].any():               # no warnings: hide the empty row
-                stats = stats.drop(columns="Note")
-            # Routes as columns, measures as rows: fits beside the map.
-            st.table(stats.T.astype(str))
-            st.caption("Past reports: night-time crimes against the person, 2022 to 2025. "
-                       "Lit: at least 3 street lights per 100 m.")
+            with st.container(border=True):
+                described = routing.describe_user_routes(data.G, routes)
+                st.subheader("3 possible paths")
+                st.markdown(path_summaries_html(routes, described), unsafe_allow_html=True)
+                table = path_table(routes, described)
+                if not table["Note"].any():               # no warnings: hide the empty row
+                    table = table.drop(columns="Note")
+                # Paths as columns, measures as rows: fits beside the map.
+                st.table(table.T.astype(str))
 
     # ---- Handle a new click, then re-run so the page shows its result ------
     click = read_new_click(map_output)
     if click is not None:
-        if st.session_state["mode"] == "pick":
-            st.session_state["message"] = pick_points(data.G, *click)
+        node = snap_point(data.G, *click)
+        if node is None:
+            st.session_state["message"] = TOO_FAR_MESSAGE
         else:
-            node = snap_click(data.G, *click)
-            if node is None:
-                st.session_state["message"] = TOO_FAR_MESSAGE
-            else:
-                add_incident(data, node)
+            add_incident(data, node)
         st.rerun()
 
 
