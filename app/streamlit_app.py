@@ -4,11 +4,11 @@ Owner: UI person
 
 Run:  streamlit run app/streamlit_app.py
 Needs: street_graph_demo.graphml (Phase 2, cut-off config.DEMO_CUTOFF) and
-       crime_snapped.parquet (Phase 2).
-       node_risk_demo.parquet (Phase 3) is optional: without it the app shows
-       Routes 1 and 2 only, and says the ML route isn't ready yet.
+       node_risk_demo.parquet (Phase 3), made from the same street map.
+       Without the ML file the app still runs: routing.user_routes then uses
+       past crime counts in place of the ML risk, and the sidebar says so.
 
-How a Streamlit page works: every time the user clicks or moves a slider, this
+How a Streamlit page works: every time the user clicks or picks something, this
 whole file runs again from the top. What this visitor has chosen (start, end,
 click mode) lives in st.session_state, which survives re-runs. Anything slow
 (the street graph) is loaded once with @st.cache_resource and shared.
@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import folium
-import geopandas as gpd
 import networkx as nx
 import pandas as pd
 import streamlit as st
@@ -59,12 +58,6 @@ PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
 }
 NO_PRESET: str = "None (click on the map)"
 
-# Weight sliders: label shown, and the help text under the (?) icon.
-WEIGHT_SLIDERS: dict[str, tuple[str, str]] = {
-    "crime": ("Past crimes", "Avoid streets near places with past night-time crimes."),
-    "dark": ("Dark streets", "Avoid streets with few or no street lights."),
-    "isolated": ("Isolated paths", "Avoid park paths, alleys, parking lots and underpasses."),
-}
 # A click farther than this from any intersection is ignored (e.g. a click in
 # the river or outside the study area would otherwise snap somewhere odd).
 MAX_CLICK_DISTANCE_M: float = 150.0
@@ -72,9 +65,6 @@ MAX_CLICK_DISTANCE_M: float = 150.0
 # How many night crimes one "Add incident" click adds at an intersection.
 # Click the same spot again to add more.
 FAKE_CRIMES_PER_INCIDENT: int = 1
-
-WEIGHT_MAX: float = 2.0     # slider range is 0 to this
-WEIGHT_STEP: float = 0.1
 
 # Name and colour of each route. Colour-blind-safe colours.
 ROUTE_STYLE: dict[RiskSource, tuple[str, str]] = {
@@ -101,9 +91,8 @@ class DemoData:
     """Everything the page needs, loaded once."""
 
     G: nx.MultiDiGraph                 # street graph with all safety numbers
-    node_risk: pd.DataFrame | None     # ML risk per intersection; None if Phase 3 isn't ready
-    night_crimes: gpd.GeoDataFrame     # past night person-crimes, for "Past reports within 50 m"
-    model_note: str = ""               # why the ML route is off, shown on the page
+    node_risk: pd.DataFrame | None     # ML risk per intersection; None if it couldn't be loaded
+    model_note: str = ""               # why the ML risk is off, shown on the page
 
     # Fake incidents (function 5). Kept here, not in st.session_state, because
     # they change the shared graph: if the page is refreshed mid-demo, the
@@ -114,7 +103,7 @@ class DemoData:
 
     @property
     def has_model(self) -> bool:
-        """True when Route 3 can be drawn."""
+        """True when the ML risk is on the streets (model_risk_score)."""
         return self.node_risk is not None
 
 
@@ -123,7 +112,7 @@ class DemoData:
 # ---------------------------------------------------------------------------
 @st.cache_resource(show_spinner="Loading the Ottawa street map (about a minute the first time)...")
 def load_resources() -> DemoData:
-    """Load the graph, the ML risk (if it exists) and the past crimes, once.
+    """Load the graph and put the ML risk on its streets, once.
 
     @st.cache_resource means this runs only on the first visit; every re-run
     after that gets the same DemoData back instantly.
@@ -138,19 +127,20 @@ def load_resources() -> DemoData:
             f"expected {config.DEMO_CUTOFF}. Re-run 'python scripts/02_build_graph.py'."
         )
 
-    # Route 3 needs the ML risk from Phase 3. If it isn't there yet (or doesn't
-    # cover every intersection), the app still works with Routes 1 and 2.
+    # The user paths use the ML risk (config.USER_CRIME_SOURCE). It is read
+    # with the team's read_node_table, which refuses a file made from a
+    # different street map (its node IDs would point at the wrong corners).
+    # If the file is missing or doesn't fit, the app still runs: user_routes
+    # falls back to past crime counts, and the sidebar shows why.
     node_risk, model_note = None, ""
-    if not config.NODE_RISK_DEMO.exists():
-        model_note = "The ML route will appear once Phase 3 has made node_risk_demo.parquet."
-    else:
-        try:
-            node_risk = pd.read_parquet(config.NODE_RISK_DEMO)
-            routing.attach_model_risk(G, node_risk)   # adds model_risk_score to every street
-        except (ValueError, KeyError, NotImplementedError) as error:
-            node_risk, model_note = None, f"The ML route is off: {error}"
+    try:
+        node_risk = street_graph.read_node_table(config.NODE_RISK_DEMO, G)
+        routing.attach_model_risk(G, node_risk)   # adds model_risk_score to every street
+    except (FileNotFoundError, ValueError, KeyError) as error:
+        node_risk = None
+        model_note = f"ML risk not loaded, so the paths use past crime counts. ({error})"
 
-    return DemoData(G=G, node_risk=node_risk, night_crimes=_night_crimes(), model_note=model_note)
+    return DemoData(G=G, node_risk=node_risk, model_note=model_note)
 
 
 def _load_graph(graphml_path: Path, cache_path: Path) -> nx.MultiDiGraph:
@@ -173,21 +163,6 @@ def _load_graph(graphml_path: Path, cache_path: Path) -> nx.MultiDiGraph:
     with open(cache_path, "wb") as file:
         pickle.dump(G, file, protocol=pickle.HIGHEST_PROTOCOL)
     return G
-
-
-def _night_crimes() -> gpd.GeoDataFrame:
-    """Night crimes against the person from CRIME_HISTORY_START up to DEMO_CUTOFF.
-
-    These are the same crimes Phase 2 counted for crime_score on the demo
-    graph, so "Past reports within 50 m" in the table measures what Route 2
-    was steered away from. Display only: routing never reads this table.
-    """
-    crime = gpd.read_parquet(config.CRIME_SNAPPED)
-    in_window = (crime["occurred_date"] >= pd.Timestamp(config.CRIME_HISTORY_START)) & (
-        crime["occurred_date"] < pd.Timestamp(config.DEMO_CUTOFF)
-    )
-    keep = crime["is_person"] & crime["is_night"] & in_window
-    return crime.loc[keep, ["offence_id", "occurred_date", "geometry"]].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -241,36 +216,6 @@ def init_state() -> None:
 # ---------------------------------------------------------------------------
 # 3. Sidebar controls
 # ---------------------------------------------------------------------------
-def weight_sliders() -> Weights:
-    """Sidebar sliders for the crime, darkness and isolation weights
-    (start at config.DEFAULT_WEIGHTS), with a reset button.
-
-    Each slider has a key ("w_crime", ...), so Streamlit keeps its value in
-    st.session_state; that is what lets the reset button change it.
-    """
-    st.sidebar.subheader("How much to avoid")
-    st.sidebar.caption("0 = ignore. Higher = accept a longer walk to avoid it.")
-
-    for name in WEIGHT_SLIDERS:                       # first run: start at the defaults
-        st.session_state.setdefault(f"w_{name}", config.DEFAULT_WEIGHTS[name])
-
-    values = {}
-    for name, (label, help_text) in WEIGHT_SLIDERS.items():
-        values[name] = st.sidebar.slider(
-            label, min_value=0.0, max_value=WEIGHT_MAX, step=WEIGHT_STEP,
-            key=f"w_{name}", help=help_text,
-        )
-    st.sidebar.button("Reset weights", on_click=_reset_weights)
-    return Weights(crime=values["crime"], dark=values["dark"], isolated=values["isolated"])
-
-
-def _reset_weights() -> None:
-    """Button callback: put every slider back to config.DEFAULT_WEIGHTS.
-    Callbacks run before the page re-runs, so the sliders show the new values."""
-    for name in WEIGHT_SLIDERS:
-        st.session_state[f"w_{name}"] = config.DEFAULT_WEIGHTS[name]
-
-
 def preset_trip_picker(G: nx.MultiDiGraph) -> None:
     """Sidebar dropdown of ready-made demo trips. Picking one sets the start
     and end in st.session_state, so the demo doesn't depend on lucky clicks."""
@@ -305,7 +250,7 @@ def read_new_click(map_output: dict | None) -> tuple[float, float] | None:
     """The (lat, lon) of a NEW click on the map, or None.
 
     The map widget reports its last click on every re-run, not just once, so
-    moving a slider would "replay" the old click. We remember the click we
+    picking a demo trip would "replay" the old click. We remember the click we
     already handled in st.session_state["last_click"] and skip it.
     """
     clicked = (map_output or {}).get("last_clicked")
@@ -419,18 +364,18 @@ def reset_incidents(data: DemoData) -> None:
 # ---------------------------------------------------------------------------
 # 6. Routes and their numbers
 # ---------------------------------------------------------------------------
-def compute_routes(
-    data: DemoData, source: int, target: int, weights: Weights
-) -> dict[RiskSource, Route]:
+def compute_routes(data: DemoData, source: int, target: int) -> dict[RiskSource, Route]:
     """The three routes (or two, if the ML risk isn't loaded), keyed
     "none", "counts", "model". Raises nx.NetworkXNoPath if there is no route.
 
     Streamlit re-runs the page for every click, even ones that don't change
     the trip (e.g. switching the click mode). A* over the whole city takes a
     moment, so the last answer is kept in st.session_state and reused while
-    the trip, the weights and the fake incidents are all the same.
+    the trip and the fake incidents are the same.
+    (Until step 3 switches to routing.user_routes, the default weights are used.)
     """
-    question = (source, target, weights, tuple(data.incidents), data.has_model)
+    weights = Weights()
+    question = (source, target, tuple(data.incidents), data.has_model)
     saved = st.session_state.get("route_cache")
     if saved is not None and saved[0] == question:
         return saved[1]
@@ -588,7 +533,7 @@ def instruction() -> str:
 
 
 def main() -> None:
-    """Page layout: sidebar (mode, preset trip, weights, resets) -> routes ->
+    """Page layout: sidebar (mode, preset trip, resets) -> routes ->
     map (clicks go to pick_points or add_incident) -> stats table."""
     st.set_page_config(page_title="Safer night walking routes, Ottawa", layout="wide")
     st.title("Safer night walking routes in Ottawa")
@@ -606,7 +551,6 @@ def main() -> None:
                      format_func=CLICK_MODES.get, key="mode")
     preset_trip_picker(data.G)
     st.sidebar.button("Clear trip", on_click=_clear_trip)
-    weights = weight_sliders()
 
     st.sidebar.subheader("Fake incidents")
     st.sidebar.caption(f"{len(data.incidents)} added. They change Route 2 only.")
@@ -621,7 +565,7 @@ def main() -> None:
     if trip is not None:
         try:
             with st.spinner("Finding routes..."):
-                routes = compute_routes(data, *trip, weights)
+                routes = compute_routes(data, *trip)
         except nx.NetworkXNoPath:
             st.warning("No walking route joins these two points. Try another end point.")
 
