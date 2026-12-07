@@ -1,0 +1,27 @@
+# Look of the demo app (Phase 7): "midnight gold".
+# Streamlit reads this file when the app is started from the project folder
+# (streamlit run app/streamlit_app.py). Colours and fonts only; the page's
+# extra touches (background picture, see-through sidebar, gold button) are in
+# app/streamlit_app.py, page_style().
+
+[server]
+# Serves app/static/ (the background picture) at app/static/...
+enableStaticServing = true
+
+[theme]
+base = "dark"
+primaryColor = "#E7B85C"              # gold: buttons, selected items
+backgroundColor = "#0B111C"           # page (under the background picture)
+secondaryBackgroundColor = "#131C2C"  # input boxes, table header
+textColor = "#E9E4DA"
+borderColor = "#2A3448"
+# Fonts from Google Fonts (need internet; without it the default font is used).
+# Avoid font names ending in a digit (e.g. "Source Sans 3"): browsers ignore them.
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Lora:https://fonts.googleapis.com/css2?family=Lora:wght@500;600;700&display=swap"
+headingFontWeights = 600
+baseRadius = "0.6rem"
+
+[theme.sidebar]
+backgroundColor = "#080C16"
+secondaryBackgroundColor = "#111A2B"
