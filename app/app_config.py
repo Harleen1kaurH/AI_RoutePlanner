@@ -1,7 +1,7 @@
 """Settings for the demo app (app/streamlit_app.py).
 
 Everything we might want to change about the page lives here: demo trips,
-where the map opens, the address search, the paths' names and colours, and
+where the map opens, what a map click does, the paths' names and colours, and
 the page's name, line and background picture. The page's colours and fonts
 are in .streamlit/config.toml. The team's project settings (data paths,
 dates, routing weights) stay in src/saferoutes/config.py.
@@ -35,34 +35,54 @@ PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
     "LeBreton Flats → Sandy Hill": ((45.4140, -75.7160), (45.4230, -75.6800)),
     "Ottawa Train Station → Vanier": ((45.4166, -75.6517), (45.4365, -75.6620)),
 }
-NO_PRESET: str = "None (use the search boxes)"
+NO_PRESET: str = "None (click on the map)"
 
-# Address search (OpenStreetMap's Nominatim, through geopy). Its usage policy
-# asks for a name that identifies the app and at most one search per second.
-GEOCODER_APP_NAME: str = "comp3106"
-SEARCH_TIMEOUT_S: float = 10.0
-# Only places inside the study area are returned (lon/lat box from config).
-_WEST, _SOUTH, _EAST, _NORTH = config.STUDY_BBOX_LATLON
-SEARCH_VIEWBOX: tuple[tuple[float, float], tuple[float, float]] = ((_NORTH, _WEST), (_SOUTH, _EAST))
+# What a click on the map does, chosen with the switch in the sidebar.
+# The switch stays where the user puts it.
+CLICK_MODES: dict[str, str] = {
+    "pick": "Picks start / end",
+    "incident": "Adds an incident",
+}
+
+# Naming a clicked start/end after nearby streets (shown in the sidebar).
+# Two sources: the corner names in the City's records (the "intersection"
+# column of crime_clean.parquet, e.g. "BANK ST, SOMERSET ST"), which cover
+# downtown, where the walking graph has only unnamed sidewalks; and the named
+# roads of the graph, which cover the suburbs.
+#   a known corner within CORNER_NAME_M   -> "Bank St & Somerset St"
+#   two named roads within STREET_CORNER_M -> "Castlefrank Road & Katimavik Road"
+#   else the nearest within STREET_NEAR_M -> "near ..."
+CORNER_NAME_M: float = 40.0
+STREET_CORNER_M: float = 30.0
+STREET_NEAR_M: float = 150.0
+# Street types used for names: roads people know (not sidewalks, park paths,
+# parking lanes or indoor corridors, whose names read oddly as an address).
+NAMED_ROAD_TYPES: set[str] = {
+    "motorway", "trunk", "primary", "secondary", "tertiary", "unclassified",
+    "residential", "living_street", "pedestrian",
+    "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link",
+}
 
 # How many fake incidents one click on the map adds at the nearest
 # intersection (passed to routing.add_incident). Click again to add more.
 INCIDENTS_PER_CLICK: int = 1
 
 # Name and colour of each path, as shown on the page (table headings, legend,
-# map tooltips). The keys are the team's (routing.user_routes). Bright
-# shades, so they show on the dark map; Best Lit is also dashed.
+# map tooltips). The keys are the team's (routing.user_routes). All solid lines:
+#   Shortest     blue   (blue means fast)
+#   Fewest Past  green  (green means safe)
+#   Best Lit     yellow (the colour of street light)
 PATH_STYLE: dict[PathName, tuple[str, str]] = {
-    "shortest": ("Shortest Path", "#22C55E"),                       # green
-    "fewest_incidents": ("Fewest Past Incidents Path", "#F59E0B"),  # orange
-    "best_lit": ("Best Lit Path", "#3B82F6"),                       # blue, dashed
+    "shortest": ("Shortest Path", "#3B82F6"),                       # blue
+    "fewest_incidents": ("Fewest Past Incidents Path", "#22C55E"),  # green
+    "best_lit": ("Best Lit Path", "#FACC15"),                       # yellow
 }
-# Line width and dash for each path. Drawn widest first, so where paths
+# Line width of each path, in pixels. Drawn widest first, so where paths
 # share streets all of them stay visible (a thin line on top of a wide one).
-PATH_LINE: dict[PathName, tuple[int, str | None]] = {
-    "shortest": (8, None),
-    "fewest_incidents": (5, None),
-    "best_lit": (3, "8 6"),          # dashed
+PATH_WIDTH: dict[PathName, int] = {
+    "shortest": 8,
+    "fewest_incidents": 5,
+    "best_lit": 3,
 }
 MAP_HEIGHT_PX: int = 620
 
