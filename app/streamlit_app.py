@@ -7,15 +7,18 @@ Settings: app/app_config.py (demo trips, path names and colours, ...) and
           .streamlit/config.toml (colours and fonts).
 
 What the page does - 
-  - The user types a start and a destination (or picks a demo trip).
+  - A switch in the sidebar sets what a click on the map does:
+      "Picks start / end": 1st click = start, 2nd = end, 3rd = a new trip;
+      "Adds an incident":  a fake incident at the nearest corner, and the paths
+                           that avoid incidents re-route around it ("Reset
+                           incidents" undoes it).
+    Or pick a ready-made demo trip.
   - The team's three paths are drawn: Shortest, Fewest past incidents and
     Best lit (routing.user_routes), with a table and one sentence per path.
-  - A click on the map adds a fake incident at the nearest corner, and the
-    paths that avoid incidents re-route around it; "Reset incidents" undoes it.
 
 Process - every time the user clicks or presses a button,
 this whole file runs again from the top. What this visitor has chosen (start,
-end, the addresses found) lives in st.session_state, which survives re-runs.
+end, their street names, the click mode) lives in st.session_state, which survives re-runs.
 Anything slow (the street graph) is loaded once with @st.cache_resource and shared.
 
 The whole study area is loaded (about 104,000 intersections).
@@ -23,28 +26,29 @@ The whole study area is loaded (about 104,000 intersections).
 
 from __future__ import annotations
 
+import ast
 import pickle
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import folium
+import geopandas as gpd
 import networkx as nx
 import pandas as pd
 import streamlit as st
-from geopy.exc import GeopyError
-from geopy.geocoders import Photon
 from pyproj import Transformer
+from shapely import STRtree
+from shapely.geometry import LineString, Point
 from streamlit_folium import st_folium
-from streamlit_searchbox import st_searchbox
 
 from saferoutes import config, evaluation, routing, street_graph
 from saferoutes.routing import Route, Weights
 
 from app_config import (   # the page's settings (app/app_config.py)
     PathName, GRAPH_CACHE, MAP_START_CENTRE, MAP_START_ZOOM, PRESET_TRIPS, NO_PRESET,
-    GEOCODER_APP_NAME, SEARCH_TIMEOUT_S, MIN_SEARCH_LETTERS, SEARCH_DEBOUNCE_MS,
-    SEARCH_SUGGESTIONS, SEARCH_BBOX, SEARCHBOX_STYLE, INCIDENTS_PER_CLICK, PATH_STYLE,
+    CLICK_MODES, CORNER_NAME_M, STREET_CORNER_M, STREET_NEAR_M, NAMED_ROAD_TYPES,
+    INCIDENTS_PER_CLICK, PATH_STYLE,
     PATH_WIDTH, MAP_HEIGHT_PX, TILE_FILTER, APP_NAME, EYEBROW, BACKGROUND_URL, GOLD,
 )
 
@@ -151,8 +155,9 @@ STATE_DEFAULTS: dict[str, object] = {
     "start": None,        # start intersection (node id), None until chosen
     "end": None,          # end intersection (node id), None until chosen
     "last_click": None,   # (lat, lon) of the click already handled
-    "start_label": None,  # name of the start place, shown in the From box
-    "end_label": None,    # same for the end (To box)
+    "start_label": None,  # where the start is, e.g. "Bank Street & Somerset Street West"
+    "end_label": None,    # same for the end
+    "mode": "pick",       # what a map click does: "pick" start/end, or "incident"
 }
 
 
@@ -181,6 +186,12 @@ def current_trip() -> tuple[int, int] | None:
 def preset_trip_picker(G: nx.MultiDiGraph) -> None:
     """Sidebar dropdown of ready-made demo trips. Picking one sets the start
     and end in st.session_state."""
+    # A start/end picked on the map asked for the dropdown to go back to
+    # "None" (see pick_points). A widget's value can only be changed BEFORE it
+    # is drawn, and the map is handled after the sidebar, so it's done here.
+    if st.session_state.pop("clear_preset", False):
+        st.session_state["preset"] = NO_PRESET
+
     st.sidebar.selectbox(
         ":material/map: Demo trip",
         [NO_PRESET, *PRESET_TRIPS],
@@ -192,7 +203,8 @@ def preset_trip_picker(G: nx.MultiDiGraph) -> None:
 
 
 def _apply_preset(G: nx.MultiDiGraph) -> None:
-    """snap the chosen trip's two places to intersections, and show the two place names in the search boxes."""
+    """Dropdown callback: snap the chosen trip's two places to intersections,
+    and show their names in the sidebar."""
     choice = st.session_state["preset"]
     if choice == NO_PRESET:
         return                         # keep the current trip
@@ -201,167 +213,140 @@ def _apply_preset(G: nx.MultiDiGraph) -> None:
     st.session_state["end"] = snap_to_node(G, end_lat, end_lon)
     start_name, end_name = choice.split(" → ")
     st.session_state["start_label"], st.session_state["end_label"] = start_name, end_name
-    _refill_search_boxes()          # the boxes now show the two place names
 
 
 # ---------------------------------------------------------------------------
-# 4. Searching for the start and the destination
+# 4. Clicking on the map: picking the start and the end
 
-# The two suggestion boxes: which end of the trip each sets, its key, label and hint.
-SEARCH_BOXES: tuple[tuple[str, str, str, str], ...] = (
-    ("start", "from_box", ":material/location_on: From", "e.g. Rideau Centre"),
-    ("end", "to_box", ":material/location_on: To", "e.g. Carleton University"),
+TOO_FAR_MESSAGE: str = (
+    f"No street within {config.ROUTE_SNAP_MAX_M:.0f} m of that click. Click closer to a street."
 )
 
 
-@st.cache_data(show_spinner=False, max_entries=1000)
-def find_places(text: str) -> list[tuple[str, float, float]]:
-    """Places matching the typed text, best first: (label, lat, lon).
-
-    Asks Photon for up to SEARCH_SUGGESTIONS places inside the study area
-    (SEARCH_BBOX), preferring places near downtown. Raises geopy's GeopyError
-    if the service can't be reached (no internet, timeout).
-
-    @st.cache_data remembers each answer, so the same text is never looked up
-    twice (fast, and fair to the free service).
-    """
-    photon = Photon(user_agent=GEOCODER_APP_NAME, timeout=SEARCH_TIMEOUT_S)
-    locations = photon.geocode(text, exactly_one=False, limit=SEARCH_SUGGESTIONS,
-                               location_bias=MAP_START_CENTRE, bbox=SEARCH_BBOX,
-                               language="en") or []
-    places, seen = [], set()
-    for location in locations:
-        label = _place_label(location.raw.get("properties", {}))
-        if label and label not in seen:          # the same place can come back twice
-            seen.add(label)
-            places.append((label, location.latitude, location.longitude))
-    return places
-
-
-# Kinds of place worth naming in the label, e.g. "Parliament (station)".
-_LABELLED_KINDS: set[str] = {"railway", "public_transport", "amenity", "tourism", "leisure",
-                             "shop", "building", "office", "historic"}
-
-
-def _place_label(props: dict) -> str:
-    """A short, readable label from Photon's details of a place (the sidebar
-    is narrow), e.g. "Parliament (station), Centretown" for a named place or
-    "200 Lees Avenue, Old Ottawa East" for an address."""
-    street = " ".join(str(part) for part in (props.get("housenumber"), props.get("street")) if part)
-    main = props.get("name") or street
-    if not main:
-        return ""
-    if props.get("name") and props.get("osm_key") in _LABELLED_KINDS and props.get("osm_value"):
-        main += f" ({str(props['osm_value']).replace('_', ' ')})"
-    area = props.get("district") or props.get("locality") or props.get("city")
-    return f"{main}, {area}" if area and area not in main else main
-
-
-def suggest_places(text: str) -> list[tuple[str, tuple[float, float, str] | None]]:
-    """What a box's dropdown lists for the typed text: (label shown, value).
-    The value is (lat, lon, label) for a place, or None for a note (no match,
-    no internet), which does nothing when picked."""
-    text = text.strip()
-    if len(text) < MIN_SEARCH_LETTERS:
-        return []
-    try:
-        places = find_places(text)
-    except GeopyError:
-        return [("Search isn't reachable right now (no internet?). Use a demo trip.", None)]
-    if not places:
-        return [("No match in Ottawa. Try another spelling or a nearby place.", None)]
-    return [(label, (lat, lon, label)) for label, lat, lon in places]
-
-
-def search_boxes(G: nx.MultiDiGraph) -> None:
-    """"From" and "To" boxes at the top of the sidebar that suggest places
-    while you type; picking one sets that end of the trip. The routes appear
-    as soon as both are picked."""
-    with st.sidebar:
-        _search_boxes_fragment(G)
-
-
-@st.fragment
-def _search_boxes_fragment(G: nx.MultiDiGraph) -> None:
-    """The boxes are a "fragment": while typing, only this part of the page
-    re-runs to update the suggestions, not the map. Picking a place re-runs
-    the whole page (in _choose_place), so the routes update."""
-    for which, key, label, hint in SEARCH_BOXES:
-        st.markdown(label)               # the boxes can't show icons, so the label sits above
-        try:
-            st_searchbox(
-                suggest_places,
-                key=key,
-                placeholder=hint,
-                default_searchterm=st.session_state[f"{which}_label"] or "",
-                debounce=SEARCH_DEBOUNCE_MS,         # wait for a pause in typing
-                rerun_scope="fragment",
-                edit_after_submit="option",          # click a picked place to edit it
-                style_overrides=SEARCHBOX_STYLE,
-                submit_function=lambda place, which=which: _choose_place(G, which, place),
-                reset_function=lambda which=which: _forget_place(which),
-            )
-        except IndexError:
-            # The add-on remembers a pick as a position in the list ("the 6th
-            # place"). If a newer search shortened the list after it was shown
-            # but before the click, that position no longer exists and the
-            # add-on raises IndexError. Start this box over (its trip end is
-            # kept) and ask for the pick again, instead of crashing the page.
-            st.session_state.pop(key, None)
-            st.session_state["message"] = (
-                "The list of places changed while you were picking. Please pick the place again.")
-            st.rerun()
-
-
-def _choose_place(G: nx.MultiDiGraph, which: str, place: tuple[float, float, str] | None) -> None:
-    """A place was picked in the "start" or "end" box: snap it to the nearest
-    intersection and make it that end of the trip, then re-run the page."""
-    if place is None:                    # a note ("no match"), not a place
-        return
-    lat, lon, label = place
-    node = snap_point(G, lat, lon)
-    other = st.session_state["end" if which == "start" else "start"]
-    if node is None:
-        st.session_state["message"] = f'"{label}" is outside the map. Pick a place in Ottawa.'
-    elif node == other:
-        st.session_state["message"] = "Start and destination are the same place. Pick two different places."
-    else:
-        st.session_state[which], st.session_state[f"{which}_label"] = node, label
-        st.session_state["preset"] = NO_PRESET      # the trip is the user's own now
-    st.rerun()                           # the whole page, so the routes update
-
-
-def _forget_place(which: str) -> None:
-    """A box was cleared (its x): forget that end of the trip."""
-    st.session_state[which] = st.session_state[f"{which}_label"] = None
-    st.session_state["preset"] = NO_PRESET
-    st.rerun()
-
-
-def _refill_search_boxes() -> None:
-    """Make both boxes start over, showing start_label / end_label (or empty).
-    Used by the demo trips and Clear trip. Each box keeps its state under its
-    key; removing it makes the box draw itself again from its defaults."""
-    for _, key, _, _ in SEARCH_BOXES:
-        st.session_state.pop(key, None)
-
-
 def snap_point(G: nx.MultiDiGraph, lat: float, lon: float) -> int | None:
-    """The intersection for a searched or clicked point, or None if it's
-    outside the map (farther than config.ROUTE_SNAP_MAX_M from every street)."""
+    """The intersection for a clicked point, or None if it's outside the map
+    (farther than config.ROUTE_SNAP_MAX_M from every street)."""
     try:
         return snap_to_node(G, lat, lon)
     except ValueError:
         return None
 
 
+def pick_points(G: nx.MultiDiGraph, lat: float, lon: float) -> str | None:
+    """A click in "Picks start / end" mode: 1st click = start, 2nd = end,
+    3rd = a new start (the old trip is cleared). Each point is snapped to the
+    nearest intersection with the team's routing.nearest_node and named after
+    its street(s) for the sidebar.
+
+    Returns a short message if the click was not used, else None.
+    """
+    node = snap_point(G, lat, lon)
+    if node is None:
+        return TOO_FAR_MESSAGE
+
+    state = st.session_state
+    if state["start"] is None or state["end"] is not None:
+        # No trip yet, or a full trip already: this click starts a new trip.
+        state["start"], state["start_label"] = node, street_label(G, node)
+        state["end"] = state["end_label"] = None
+    elif node == state["start"]:
+        return "That's the start point. Click somewhere else for the end."
+    else:
+        state["end"], state["end_label"] = node, street_label(G, node)
+
+    # The trip is the user's own now, not a demo trip: the dropdown goes back
+    # to "None" at the start of the next run (see preset_trip_picker).
+    state["clear_preset"] = True
+    return None
+
+
+def street_label(G: nx.MultiDiGraph, node: int) -> str:
+    """A name for an intersection, for the sidebar: "Bank St & Somerset St"
+    at a known corner, "Castlefrank Road & Katimavik Road" where two named
+    roads meet, "near Lees Avenue" a little farther away.
+    """
+    point = Point(G.nodes[node]["x"], G.nodes[node]["y"])
+
+    corner_names, corner_tree = _corner_names()
+    corners = sorted((corner_tree.geometries[i].distance(point), corner_names[i])
+                     for i in corner_tree.query(point, predicate="dwithin", distance=STREET_NEAR_M))
+    if corners and corners[0][0] <= CORNER_NAME_M:
+        return corners[0][1]
+
+    road_names, road_tree = _named_roads(G)
+    roads = sorted((road_tree.geometries[i].distance(point), road_names[i])
+                   for i in road_tree.query(point, predicate="dwithin", distance=STREET_NEAR_M))
+    close: list[str] = []                  # different road names within STREET_CORNER_M
+    for distance, name in roads:
+        if distance > STREET_CORNER_M or len(close) == 2:
+            break
+        if name not in close:
+            close.append(name)
+    if len(close) == 2:
+        return " & ".join(close)
+
+    nearest = min(corners[:1] + roads[:1], default=None)
+    if nearest is not None:
+        return "near " + nearest[1]
+    return "a point on the map"
+
+
+@st.cache_resource(show_spinner=False)
+def _corner_names() -> tuple[list[str], STRtree]:
+    """The City's corner names with their positions, from the "intersection"
+    column of Phase 1's crime_clean.parquet (only the names and positions are
+    used). "BANK ST, SOMERSET ST" becomes "Bank St & Somerset St"; entries that
+    describe a spot along a street ("RIDEAU ST, 88 W OF WILLIAM ST") are left
+    out. Built once and kept; empty if the file is missing."""
+    try:
+        table = gpd.read_parquet(config.CRIME_CLEAN, columns=["intersection", "geometry"])
+    except (FileNotFoundError, OSError, ValueError):
+        return [], STRtree([])
+    table = table.dropna(subset=["intersection"]).drop_duplicates("intersection")
+    names: list[str] = []
+    points: list[Point] = []
+    for raw, point in zip(table["intersection"], table.geometry):
+        parts = [part.strip() for part in raw.split(",")]
+        if len(parts) != 2 or any(ch.isdigit() for ch in raw) or not all(parts):
+            continue
+        names.append(" & ".join(part.title() for part in parts))
+        points.append(point)
+    return names, STRtree(points)
+
+
+@st.cache_resource(show_spinner=False)
+def _named_roads(_G: nx.MultiDiGraph) -> tuple[list[str], STRtree]:
+    """Every named road (NAMED_ROAD_TYPES) as a line in metres, with a spatial
+    index for "which roads are near this point". Built once (a few seconds)
+    and kept. (The leading _ tells Streamlit not to try to hash the graph.)
+
+    A road can carry several names, stored as a list, or as a list written out
+    as text ("['A', 'B']") after the graph's round trip through GraphML.
+    """
+    G = _G
+    names: list[str] = []
+    lines: list[LineString] = []
+    for u, v, edge in G.edges(data=True):
+        value = edge.get("name")
+        if not value or edge.get("street_type") not in NAMED_ROAD_TYPES:
+            continue
+        if isinstance(value, str) and value.startswith("["):
+            try:
+                value = ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                pass
+        name = value[0] if isinstance(value, list) and value else value
+        if not isinstance(name, str) or not name.strip():
+            continue
+        line = edge.get("geometry") or LineString(
+            [(G.nodes[u]["x"], G.nodes[u]["y"]), (G.nodes[v]["x"], G.nodes[v]["y"])])
+        names.append(name.strip())
+        lines.append(line)
+    return names, STRtree(lines)
+
+
 # ---------------------------------------------------------------------------
 # 5. Clicking on the map: fake incidents
-
-TOO_FAR_MESSAGE: str = (
-    f"No street within {config.ROUTE_SNAP_MAX_M:.0f} m of that click. Click closer to a street."
-)
-
 
 def read_new_click(map_output: dict | None) -> tuple[float, float] | None:
     """The (lat, lon) of a NEW click on the map, or None.
@@ -573,11 +558,15 @@ def path_focus(G: nx.MultiDiGraph, routes: dict[PathName, Route]) -> tuple[tuple
 
 
 def instruction() -> str:
-    """One line telling the user what to do next."""
-    if st.session_state["start"] is None or st.session_state["end"] is None:
-        return "Search for a start and a destination, or pick a demo trip in the sidebar."
-    return ("Click on the map to add a fake incident at the nearest corner. "
-            "The paths that avoid incidents will re-route around it.")
+    """One line telling the user what a click on the map will do next."""
+    if st.session_state["mode"] == "incident":
+        return ("Click on the map to add a fake incident at the nearest corner. "
+                "The paths that avoid incidents will re-route around it.")
+    if st.session_state["start"] is None:
+        return "Click on the map to choose a **start**, or pick a demo trip in the sidebar."
+    if st.session_state["end"] is None:
+        return "Now click to choose the **end**."
+    return "Click again to start a new trip."
 
 
 def page_style() -> None:
@@ -619,8 +608,9 @@ SHIELD_SVG: str = (
 
 
 def main() -> None:
-    """Page layout: sidebar (search boxes, demo trips, resets) -> paths ->
-    map (a click adds a fake incident) beside the paths' summary and table."""
+    """Page layout: sidebar (click mode, the trip, demo trips, resets) ->
+    paths -> map (a click picks start/end or adds an incident) beside the
+    paths' summary and table."""
     st.set_page_config(page_title=APP_NAME, layout="wide")
     page_style()
     st.sidebar.markdown(f'<div class="sw-brand">{SHIELD_SVG}{APP_NAME}</div>', unsafe_allow_html=True)
@@ -629,15 +619,23 @@ def main() -> None:
 
     data = load_resources()
     init_state()
-    # ---- Sidebar: search at the top, then demo trips and resets -----------
-    search_boxes(data.G)
+    # ---- Sidebar: click mode and the trip, then demo trips and resets -----
+    st.sidebar.segmented_control(
+        ":material/touch_app: A click on the map", list(CLICK_MODES),
+        format_func=CLICK_MODES.get, key="mode", required=True,   # one is always on
+    )
+    for which, icon in (("start", ":material/trip_origin:"), ("end", ":material/location_on:")):
+        label = st.session_state[f"{which}_label"]
+        st.sidebar.markdown(f"{icon} **{which.capitalize()}:** {label or '*not chosen*'}")
     st.sidebar.divider()
     preset_trip_picker(data.G)
     st.sidebar.button("Clear trip", on_click=_clear_trip, icon=":material/delete:")
 
     st.sidebar.divider()
     st.sidebar.subheader(":material/warning: Fake incidents")
-    st.sidebar.caption(f"{len(data.incidents)} added. Click on the map to add one.")
+    hint = ("Click on the map to add one." if st.session_state["mode"] == "incident"
+            else f"Switch the click to \"{CLICK_MODES['incident']}\" to add one.")
+    st.sidebar.caption(f"{len(data.incidents)} added. {hint}")
     st.sidebar.button("Reset incidents", on_click=reset_incidents, args=(data,),
                       icon=":material/refresh:", disabled=not data.incidents)
     if data.model_note:
@@ -660,7 +658,7 @@ def main() -> None:
         st.session_state["map_focus"] = path_focus(data.G, routes)
     centre, zoom = st.session_state.get("map_focus", (MAP_START_CENTRE, MAP_START_ZOOM))
 
-    # A message left by the last click or search (e.g. "too far from a street").
+    # A message left by the last click (e.g. "too far from a street").
     message = st.session_state.pop("message", None)
     if message:
         st.warning(message)
@@ -694,21 +692,22 @@ def main() -> None:
     # ---- Handle a new click, then re-run so the page shows its result ------
     click = read_new_click(map_output)
     if click is not None:
-        node = snap_point(data.G, *click)
-        if node is None:
-            st.session_state["message"] = TOO_FAR_MESSAGE
+        if st.session_state["mode"] == "pick":
+            st.session_state["message"] = pick_points(data.G, *click)
         else:
-            add_incident(data, node)
+            node = snap_point(data.G, *click)
+            if node is None:
+                st.session_state["message"] = TOO_FAR_MESSAGE
+            else:
+                add_incident(data, node)
         st.rerun()
 
 
 def _clear_trip() -> None:
-    """Button callback: forget the start and end, the demo trip choice and
-    what's in the search boxes."""
+    """Button callback: forget the start and end and the demo trip choice."""
     st.session_state["start"] = st.session_state["end"] = None
     st.session_state["start_label"] = st.session_state["end_label"] = None
     st.session_state["preset"] = NO_PRESET
-    _refill_search_boxes()
 
 
 if __name__ == "__main__":

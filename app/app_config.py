@@ -1,7 +1,7 @@
 """Settings for the demo app (app/streamlit_app.py).
 
 Everything we might want to change about the page lives here: demo trips,
-where the map opens, the address search, the paths' names and colours, and
+where the map opens, what a map click does, the paths' names and colours, and
 the page's name, line and background picture. The page's colours and fonts
 are in .streamlit/config.toml. The team's project settings (data paths,
 dates, routing weights) stay in src/saferoutes/config.py.
@@ -35,24 +35,33 @@ PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
     "LeBreton Flats → Sandy Hill": ((45.4140, -75.7160), (45.4230, -75.6800)),
     "Ottawa Train Station → Vanier": ((45.4166, -75.6517), (45.4365, -75.6620)),
 }
-NO_PRESET: str = "None (use the search boxes)"
+NO_PRESET: str = "None (click on the map)"
 
-# Address search with suggestions while typing. It uses Photon
-# (photon.komoot.io), a free search service for OpenStreetMap data that is
-# built for search-as-you-type and tolerates partial names and typos.
-# (Nominatim, the other free OpenStreetMap search, forbids suggestions while
-# typing.) Photon's terms: use it fairly, heavy use gets throttled. So we only
-# search after MIN_SEARCH_LETTERS letters, wait SEARCH_DEBOUNCE_MS after the
-# last key press, and remember every answer.
-GEOCODER_APP_NAME: str = "comp3106"
-SEARCH_TIMEOUT_S: float = 10.0
-MIN_SEARCH_LETTERS: int = 3
-SEARCH_DEBOUNCE_MS: int = 300
-SEARCH_SUGGESTIONS: int = 6        # how many places the dropdown lists
-# Only places inside the study area (lon/lat box from config); places near
-# downtown (MAP_START_CENTRE) come first.
-_WEST, _SOUTH, _EAST, _NORTH = config.STUDY_BBOX_LATLON
-SEARCH_BBOX: tuple[tuple[float, float], tuple[float, float]] = ((_SOUTH, _WEST), (_NORTH, _EAST))
+# What a click on the map does, chosen with the switch in the sidebar.
+# The switch stays where the user puts it.
+CLICK_MODES: dict[str, str] = {
+    "pick": "Picks start / end",
+    "incident": "Adds an incident",
+}
+
+# Naming a clicked start/end after nearby streets (shown in the sidebar).
+# Two sources: the corner names in the City's records (the "intersection"
+# column of crime_clean.parquet, e.g. "BANK ST, SOMERSET ST"), which cover
+# downtown, where the walking graph has only unnamed sidewalks; and the named
+# roads of the graph, which cover the suburbs.
+#   a known corner within CORNER_NAME_M   -> "Bank St & Somerset St"
+#   two named roads within STREET_CORNER_M -> "Castlefrank Road & Katimavik Road"
+#   else the nearest within STREET_NEAR_M -> "near ..."
+CORNER_NAME_M: float = 40.0
+STREET_CORNER_M: float = 30.0
+STREET_NEAR_M: float = 150.0
+# Street types used for names: roads people know (not sidewalks, park paths,
+# parking lanes or indoor corridors, whose names read oddly as an address).
+NAMED_ROAD_TYPES: set[str] = {
+    "motorway", "trunk", "primary", "secondary", "tertiary", "unclassified",
+    "residential", "living_street", "pedestrian",
+    "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link",
+}
 
 # How many fake incidents one click on the map adds at the nearest
 # intersection (passed to routing.add_incident). Click again to add more.
@@ -90,19 +99,3 @@ EYEBROW: str = "Safer cities. Brighter nights."       # small gold line above th
 # (server.enableStaticServing in .streamlit/config.toml).
 BACKGROUND_URL: str = "app/static/midnight_gold_background.png"
 GOLD: str = "#E7B85C"
-
-# Colours of the From/To suggestion boxes, to match the dark theme in
-# .streamlit/config.toml (the boxes draw themselves, so they need their own).
-SEARCHBOX_STYLE: dict = {
-    "searchbox": {
-        "control": {"backgroundColor": "#131C2C", "borderColor": "#2A3448"},
-        "input": {"color": "#E9E4DA"},
-        "singleValue": {"color": "#E9E4DA"},
-        "placeholder": {"color": "#8A93A6"},
-        "menuList": {"backgroundColor": "#131C2C"},
-        "option": {"color": "#E9E4DA", "backgroundColor": "#131C2C", "highlightColor": "#22304A"},
-        "optionEmpty": "hidden",     # no "No options" flash while suggestions load
-    },
-    "clear": {"clearable": "always", "fill": "#8A93A6", "stroke": "#8A93A6"},
-    "dropdown": {"fill": "#8A93A6"},
-}
