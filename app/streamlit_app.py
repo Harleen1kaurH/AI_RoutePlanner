@@ -288,18 +288,29 @@ def _search_boxes_fragment(G: nx.MultiDiGraph) -> None:
     the whole page (in _choose_place), so the routes update."""
     for which, key, label, hint in SEARCH_BOXES:
         st.markdown(label)               # the boxes can't show icons, so the label sits above
-        st_searchbox(
-            suggest_places,
-            key=key,
-            placeholder=hint,
-            default_searchterm=st.session_state[f"{which}_label"] or "",
-            debounce=SEARCH_DEBOUNCE_MS,         # wait for a pause in typing
-            rerun_scope="fragment",
-            edit_after_submit="option",          # click a picked place to edit it
-            style_overrides=SEARCHBOX_STYLE,
-            submit_function=lambda place, which=which: _choose_place(G, which, place),
-            reset_function=lambda which=which: _forget_place(which),
-        )
+        try:
+            st_searchbox(
+                suggest_places,
+                key=key,
+                placeholder=hint,
+                default_searchterm=st.session_state[f"{which}_label"] or "",
+                debounce=SEARCH_DEBOUNCE_MS,         # wait for a pause in typing
+                rerun_scope="fragment",
+                edit_after_submit="option",          # click a picked place to edit it
+                style_overrides=SEARCHBOX_STYLE,
+                submit_function=lambda place, which=which: _choose_place(G, which, place),
+                reset_function=lambda which=which: _forget_place(which),
+            )
+        except IndexError:
+            # The add-on remembers a pick as a position in the list ("the 6th
+            # place"). If a newer search shortened the list after it was shown
+            # but before the click, that position no longer exists and the
+            # add-on raises IndexError. Start this box over (its trip end is
+            # kept) and ask for the pick again, instead of crashing the page.
+            st.session_state.pop(key, None)
+            st.session_state["message"] = (
+                "The list of places changed while you were picking. Please pick the place again.")
+            st.rerun()
 
 
 def _choose_place(G: nx.MultiDiGraph, which: str, place: tuple[float, float, str] | None) -> None:
