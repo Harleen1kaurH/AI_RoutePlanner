@@ -1,7 +1,9 @@
 """Shared settings for the whole project.
 
-Every decision from the project plan lives here, so nobody hard-codes a
-different value in their own file. Change a value here, not in your code.
+Every setting the project depends on lives here: file paths and the columns of
+each saved file, coordinate systems, night hours, cut-off dates, distances,
+model settings and routing weights. Other modules import these values instead
+of typing their own, so changing a value here changes it everywhere.
 """
 
 from __future__ import annotations
@@ -29,10 +31,9 @@ RAW_OSM_AREAS: Path = DATA_RAW / "osm_areas.parquet"       # optional, same scri
 RAW_TRANSIT_STOPS: Path = DATA_RAW / "OC_Transpo_Stops.csv"
 RAW_CALLS: Path = DATA_RAW / "Calls_For_Service.csv"       # download adds a number; any Calls_For_Service*.csv is found
 RAW_OSM_VENUES: Path = DATA_RAW / "osm_venues.parquet"     # made by scripts/00_download_osm.py --venues
-RAW_GTFS_DIR: Path = DATA_RAW / "gtfs"                    # optional, future: buses per hour at night
 
 # ---------------------------------------------------------------------------
-# Shared hand-off files (the "contracts" between team members)
+# Hand-off files: what each phase saves and later phases read.
 # Column / attribute names are listed next to each file.
 # ---------------------------------------------------------------------------
 # Phase 1 -> everyone
@@ -137,9 +138,7 @@ CRS_LATLON: str = "EPSG:4326"
 # ---------------------------------------------------------------------------
 # Study area
 # ---------------------------------------------------------------------------
-DEMO_AREA: tuple[str, ...] = ("Centretown", "Byward Market", "Lowertown")
-
-# Team's study area (Phase 2 design doc, Decision 1): a box from Stittsville (west)
+# The study area: a box from Stittsville (west)
 # to Orleans (east), Manotic (south) to the Ottawa River (north); Findlay Creek is
 # inside. (west, south, east, north) in longitude/latitude. Check it on
 # bboxfinder.com before downloading.
@@ -435,11 +434,6 @@ PRESET_DECISION: Path = RESULTS / "preset_decision.csv"   # the crime-source rul
 # Turning a clicked point into a start/end intersection (routing.nearest_node)
 INTERSECTION_SNAP_M: float = 15.0   # an intersection this close is used directly
 ROUTE_SNAP_MAX_M: float = 200.0     # farther than this from every street = outside the map
-
-# Scored graphs: the Phase 2 graphs plus model_risk_score (routing.attach_model_risk),
-# saved once so routing never has to re-score them.
-STREET_GRAPH_EVAL_ML: Path = DATA_PROCESSED / "street_graph_eval_ml.graphml"   # eval graph + NODE_RISK_EVAL
-STREET_GRAPH_DEMO_ML: Path = DATA_PROCESSED / "street_graph_demo_ml.graphml"   # demo graph + NODE_RISK_DEMO
 
 # ---------------------------------------------------------------------------
 # Evaluation (Phase 6)

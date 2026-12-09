@@ -4,10 +4,9 @@ Raw files are **not** stored in Git: they're too big and anyone can download the
 
 | Save as (in `data/raw/`) | Source | How to get it |
 |---|---|---|
-| `Criminal_Offences_Open_Data.csv` | Ottawa Police Community Safety Data Portal | https://data.ottawapolice.ca/datasets/0356deb79cfd4488956116fda366df38_0 → Download → CSV. Rename the file (the download adds a number to the name). |
+| `Criminal_Offences_Open_Data.csv` | Ottawa Police Community Safety Data Portal | https://data.ottawapolice.ca/datasets/0356deb79cfd4488956116fda366df38_0 → Download → CSV. Keep the downloaded name (any `Criminal_Offences_Open_Data*.csv` is found). |
 | `Street_Lights.csv` | Open Ottawa | https://open.ottawa.ca/datasets/street-lights/about → Download → CSV |
 | `OC_Transpo_Stops.csv` | Open Ottawa / OC Transpo | Bus stop locations with shelter and bench. Keep the downloaded name (any `OC_Transpo_Stops*.csv` is found). |
-| `gtfs/` (folder, optional) | OC Transpo | https://octranspo.com/en/plan-your-trip/travel-tools/developers → GTFS static zip → unzip into this folder |
 | `Calls_For_Service.csv` | Ottawa Police Community Safety Data Portal | "Dispatched Calls For Service Open Data" → Download → CSV. Keep the downloaded name (any `Calls_For_Service*.csv` is found). About 145 MB, 2021–2025. |
 
 ### Study area and OpenStreetMap files
@@ -16,20 +15,21 @@ Run `python scripts/00_download_osm.py --venues --areas` once (needs internet; 1
 
 | File | Contents |
 |---|---|
-| `study_area.parquet` | The study area: the team's box from Stittsville to Orléans and Manotic to the Ottawa River (`STUDY_BBOX_LATLON` in `config.py`), widened by 1 km (`STUDY_MARGIN_M`) and cut to the official City of Ottawa boundary, which removes Gatineau. In metres. |
+| `study_area.parquet` | The study area: a box from Stittsville to Orléans and Manotic to the Ottawa River (`STUDY_BBOX_LATLON` in `config.py`), widened by 1 km (`STUDY_MARGIN_M`) and cut to the official City of Ottawa boundary, which removes Gatineau. In metres. |
 | `osm_walk_raw.graphml` | The walking network inside the study area (a few hundred MB) |
 | `osm_venues.parquet` | Bars, pubs and nightclubs (`--venues`) |
 | `osm_areas.parquet` | Water, parks, parking and industrial land (`--areas`) |
 
-Use `--skip-graph` to fetch only the extras when the map is already downloaded (it reuses the saved study area). Share the files with the team so nobody has to download again.
+Use `--skip-graph` to fetch only the extras when the map is already downloaded (it reuses the saved study area).
 
 **Phase 1 then drops every crime, light, stop, call and bar outside the study area** (counted as "outside the study area" in `results/cleaning_report.csv`), so every table covers the same area as the map. If you change the study area in `config.py`, re-run both `00_download_osm.py` and `01_prepare_data.py`.
 
-Team members can also share these files through the team's Google Drive folder instead of downloading them again.
 
 ## What the code creates
 
-`data/processed/` is filled by the scripts. See the "Hand-off files" table in the main README for each file's columns.
+`data/processed/` is filled by the scripts (see section 4 of the [main README](../README.md)). **See section 3, "Hand-off files at a glance", in [`src/README.md`](../src/README.md)** for which script makes each file and which reads it; the exact columns of each file are listed next to its path in `src/saferoutes/config.py`.
+
+To run only the demo app, you need just three of these files: they are in the submitted zip, or available as a download for the GitHub version (see step 1 in the [main README](../README.md)).
 
 ## Notes on the raw data
 

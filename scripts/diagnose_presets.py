@@ -15,6 +15,8 @@ from saferoutes import config, evaluation, routing, street_graph
 
 
 def main() -> None:
+    """Count test-period crimes at the corners each user path walks through, for every Phase 6 trip, and
+    save the table."""
     G = street_graph.load_graph(config.STREET_GRAPH_EVAL)
     routing.attach_model_risk(G, street_graph.read_node_table(config.NODE_RISK_EVAL, G))
     snapped = street_graph.read_node_table(config.CRIME_SNAPPED, G)

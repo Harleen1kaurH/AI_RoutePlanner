@@ -12,13 +12,12 @@ Makes: data/raw/study_area.parquet     (the study area, in metres; always made,
        data/raw/osm_areas.parquet      (only with --areas)
        data/raw/osm_venues.parquet     (only with --venues)
 
-The study area = the team's box (config.STUDY_BBOX_LATLON) widened by
+The study area = the box config.STUDY_BBOX_LATLON, widened by
 config.STUDY_MARGIN_M and cut to the City of Ottawa boundary (removes Gatineau);
 see data_pipeline.make_study_area. Everything is downloaded inside it.
 Tags come from config.py (OSM_EXTRA_WAY_TAGS, OSM_AREA_TAGS, OSM_VENUE_TAGS).
 The map files are saved as downloaded (longitude/latitude): Phase 2 converts
-them to metres. Share the saved files with the team (e.g. on Google Drive) so
-nobody has to download again.
+them to metres.
 
 Needs OSMnx 2 or newer:  pip install "osmnx>=2.0"
 """

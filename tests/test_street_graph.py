@@ -61,6 +61,7 @@ def corner_map() -> nx.MultiDiGraph:
 def test_merge_close_intersections_makes_one_node_per_corner(
     corner_map: nx.MultiDiGraph, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Nodes closer than the merge distance become one corner."""
     # Save the merged map in a temporary folder, never in the real data/processed/.
     monkeypatch.setattr(config, "DATA_PROCESSED", tmp_path)
 
@@ -76,6 +77,7 @@ def test_merge_close_intersections_makes_one_node_per_corner(
 def test_merge_close_intersections_reuses_saved_file(
     corner_map: nx.MultiDiGraph, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A second merge loads the saved file instead of merging again."""
     monkeypatch.setattr(config, "DATA_PROCESSED", tmp_path)
     first, _ = street_graph.merge_close_intersections(corner_map, 10.0, use_saved=False)
     second, n_removed = street_graph.merge_close_intersections(corner_map, 10.0)   # loads the file
@@ -85,6 +87,7 @@ def test_merge_close_intersections_reuses_saved_file(
 
 
 def test_keep_largest_piece_removes_island() -> None:
+    """Streets not joined to the main network are removed."""
     G = _empty_map()
     for n in range(1, 6):
         G.add_node(n, x=X0 + n, y=Y0)
@@ -102,6 +105,7 @@ def test_keep_largest_piece_removes_island() -> None:
 # Snapping and monthly counts
 # ---------------------------------------------------------------------------
 def test_snap_to_nodes_keeps_close_points_and_drops_far_ones() -> None:
+    """Points snap to the nearest intersection within the limit; farther ones are dropped."""
     G = _empty_map()
     G.add_node(10, x=X0, y=Y0)
     G.add_node(20, x=X0 + 200, y=Y0)
@@ -119,6 +123,7 @@ def test_snap_to_nodes_keeps_close_points_and_drops_far_ones() -> None:
 
 
 def test_snap_to_nodes_rejects_wrong_coordinate_system() -> None:
+    """Points that are not in metres are refused."""
     G = _empty_map()
     G.add_node(10, x=X0, y=Y0)
     latlon = gpd.GeoDataFrame(geometry=[Point(-75.69, 45.42)], crs=config.CRS_LATLON)
@@ -128,6 +133,7 @@ def test_snap_to_nodes_rejects_wrong_coordinate_system() -> None:
 
 
 def test_monthly_crime_counts() -> None:
+    """Crimes are counted per intersection per month, by kind."""
     crimes = pd.DataFrame({
         "node_id": [1, 1, 1, 2],
         "occurred_date": pd.to_datetime(["2025-03-02", "2025-03-28", "2025-04-10", "2025-03-15"]),
@@ -148,6 +154,7 @@ def test_monthly_crime_counts() -> None:
 
 
 def test_monthly_call_counts_leave_out_officer_calls_at_night() -> None:
+    """Night citizen calls leave out calls started by an officer."""
     calls = pd.DataFrame({
         "node_id": [1, 1, 1],
         "received_date": pd.to_datetime(["2025-05-01", "2025-05-02", "2025-05-03"]),
@@ -180,6 +187,7 @@ def test_monthly_call_counts_leave_out_officer_calls_at_night() -> None:
     ],
 )
 def test_add_street_type_features(tags: dict, street_type: str, isolated: int, underpass: int) -> None:
+    """OSM tags give the right street_type, isolated and underpass values."""
     G = _empty_map()
     G.add_edge(1, 2, length=50.0, **tags)
 
@@ -189,9 +197,9 @@ def test_add_street_type_features(tags: dict, street_type: str, isolated: int, u
     assert (data["street_type"], data["isolated"], data["underpass"]) == (street_type, isolated, underpass)
 
 
-def test_add_light_features_design_doc_example() -> None:
-    """Design doc, Decision 4: a 140 m street with lights at 10, 40, 70 and
-    130 m has gaps 10, 30, 30, 60, 10, so the longest dark gap is 60 m."""
+def test_add_light_features_longest_dark_gap() -> None:
+    """A 140 m street with lights at 10, 40, 70 and 130 m has gaps
+    10, 30, 30, 60, 10, so the longest dark gap is 60 m."""
     G = _empty_map()
     G.add_node(1, x=X0, y=Y0)
     G.add_node(2, x=X0 + 140, y=Y0)
@@ -221,6 +229,7 @@ def test_add_light_features_design_doc_example() -> None:
 
 
 def test_add_crime_count_features_uses_only_crimes_before_cutoff() -> None:
+    """Street crime numbers use only crimes before the graph's cut-off."""
     G = _empty_map()
     for n in (1, 2, 3, 4):
         G.add_node(n)
@@ -243,6 +252,7 @@ def test_add_crime_count_features_uses_only_crimes_before_cutoff() -> None:
 
 
 def test_crime_score_divides_by_the_average_over_all_streets() -> None:
+    """crime_score is divided by the average over ALL streets, so the city average is 1."""
     # 4 streets with past_crimes 0, 0, 1, 3 -> average over ALL streets = 1,
     # so scores are 0, 0, 1, 3 (not 0, 0, 0.5, 1.5 as with "streets with crime only").
     G = _empty_map()
@@ -265,6 +275,7 @@ def test_crime_score_divides_by_the_average_over_all_streets() -> None:
 
 
 def test_route2_and_route3_scores_are_on_the_same_scale() -> None:
+    """Proportional ML and count inputs give exactly the same street scores."""
     # If the ML probabilities are proportional to the past counts, both routes
     # must give EXACTLY the same street scores: same function, same scale, same cap.
     from saferoutes import routing
@@ -294,6 +305,7 @@ def test_route2_and_route3_scores_are_on_the_same_scale() -> None:
 
 
 def test_attach_model_risk_needs_every_intersection() -> None:
+    """attach_model_risk refuses risk tables that miss intersections."""
     from saferoutes import routing
 
     G = _empty_map()
@@ -303,6 +315,7 @@ def test_attach_model_risk_needs_every_intersection() -> None:
 
 
 def test_add_crime_count_features_caps_the_score() -> None:
+    """crime_score is capped at config.CRIME_SCORE_CAP."""
     # One hot corner on a chain of 200 streets. (A score can't be more than the
     # number of streets, since it is divided by the average, so the map must be
     # bigger than the cap.)
@@ -326,6 +339,7 @@ def test_add_crime_count_features_caps_the_score() -> None:
 # Save and load
 # ---------------------------------------------------------------------------
 def test_save_and_load_keep_numbers_as_numbers(tmp_path: Path) -> None:
+    """Saving and loading the GraphML keeps numbers and lists as their own types."""
     G = _empty_map()
     G.add_node(1, x=X0, y=Y0, street_count=1)
     G.add_node(2, x=X0 + 100, y=Y0, street_count=1)
@@ -348,11 +362,13 @@ def test_save_and_load_keep_numbers_as_numbers(tmp_path: Path) -> None:
 
 
 def test_load_graph_missing_file_says_what_to_run(tmp_path: Path) -> None:
+    """A missing graph file names the script to run."""
     with pytest.raises(FileNotFoundError, match="02_build_graph.py"):
         street_graph.load_graph(tmp_path / "missing.graphml")
 
 
 def test_each_cutoff_counts_only_its_own_crimes() -> None:
+    """Each saved graph counts only the crimes before its own cut-off."""
     G = _empty_map()
     G.add_node(1); G.add_node(2)
     G.add_edge(1, 2)
@@ -384,6 +400,7 @@ def _small_map() -> nx.MultiDiGraph:
 
 
 def test_map_id_changes_when_node_ids_point_at_other_corners() -> None:
+    """map_id changes when node IDs move to other corners or corners move."""
     G = _small_map()
     renumbered = nx.relabel_nodes(G, {0: 2, 2: 0})            # same numbers, swapped corners
     moved = _small_map()
@@ -395,6 +412,7 @@ def test_map_id_changes_when_node_ids_point_at_other_corners() -> None:
 
 
 def test_node_table_round_trip_and_refuses_another_map(tmp_path: Path) -> None:
+    """save_node_table / read_node_table round-trip, and refuse a file from another map."""
     G = _small_map()
     other = nx.relabel_nodes(G, {0: 2, 2: 0})
     counts = pd.DataFrame({"node_id": [0, 2], "n_all": [3, 1]})
@@ -413,6 +431,7 @@ def test_node_table_round_trip_and_refuses_another_map(tmp_path: Path) -> None:
 
 
 def test_read_node_table_refuses_an_unstamped_file(tmp_path: Path) -> None:
+    """A node table saved without a map ID is refused."""
     path = tmp_path / "old.parquet"
     pd.DataFrame({"node_id": [0]}).to_parquet(path)          # saved without a map ID
 
@@ -421,6 +440,7 @@ def test_read_node_table_refuses_an_unstamped_file(tmp_path: Path) -> None:
 
 
 def test_attach_model_risk_refuses_risk_from_another_map() -> None:
+    """attach_model_risk refuses risk made for another map and accepts the right one."""
     from saferoutes import routing
 
     G = _small_map()
@@ -457,6 +477,7 @@ def _fake_phase1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_calls: bo
 
 
 def test_run_without_calls_warns_and_still_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 2 without calls for service warns but still builds and stamps the graph."""
     _fake_phase1(tmp_path, monkeypatch, with_calls=False)
     graphs = {config.TEST_CUTOFF: tmp_path / "eval.graphml", config.DEMO_CUTOFF: tmp_path / "demo.graphml"}
 
@@ -473,6 +494,7 @@ def test_run_without_calls_warns_and_still_builds(tmp_path: Path, monkeypatch: p
 
 
 def test_run_with_calls_stamps_call_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 2 with calls saves call counts stamped with the map ID."""
     _fake_phase1(tmp_path, monkeypatch, with_calls=True)
     graphs = {config.TEST_CUTOFF: tmp_path / "eval.graphml"}
 

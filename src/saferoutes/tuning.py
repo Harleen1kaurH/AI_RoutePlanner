@@ -1,7 +1,5 @@
 """Phase 5: pick ONE shared set of weights for Routes 2 and 3.
 
-Owner: Routing person
-
 Routes 2 and 3 must use the same weights, so the only difference between
 them is the crime number (crime_score vs model_risk_score). The weights are
 picked here, before Phase 6, by trying every combination in

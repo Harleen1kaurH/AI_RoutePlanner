@@ -2,7 +2,7 @@
 
 Run:  python scripts/02_build_graph.py
 Needs: data/raw/osm_walk_raw.graphml (00_download_osm.py) and the output of 01_prepare_data.py
-Makes: data/processed/street_graph.graphml, crime_snapped.parquet,
+Makes: data/processed/street_graph_eval.graphml, street_graph_demo.graphml, crime_snapped.parquet,
        crime_counts_monthly.parquet, call_counts_monthly.parquet
 """
 

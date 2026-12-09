@@ -1,9 +1,31 @@
-"""Phase 6: route evaluation on random night trips.
+"""Phase 6: route evaluation on random trips, and the Phase 4 decision gate.
 
-Owner: Data person
+Routes are built only from data before config.TEST_CUTOFF (Oct 1, 2025) and
+graded on real night-time crimes against the person from the test period
+(Oct-Dec 2025), which the system never saw.
 
-Uses only data before config.TEST_CUTOFF to build routes, and real crimes
-from the test period (Oct-Dec 2025) to measure them.
+1. Trips (sample_trips): config.EVAL_N_TRIPS random start/end intersections,
+   config.TRIP_MIN_M to TRIP_MAX_M apart in a straight line (seed
+   config.RANDOM_SEED, so the same trips every run).
+2. Routes 1-3 for every trip (evaluate_trips), each measured by route_measures:
+       length_m, extra_pct   length, and % longer than the shortest route
+       crimes_passed         test-period crimes within config.CRIME_NEAR_ROUTE_M
+                             (50 m) of the route, each crime counted once
+       pct_lit               % of the length with at least 3 lights per 100 m
+       isolated_m            metres on isolated streets
+   summarize averages them per route type; check_astar_matches_dijkstra
+   checks that A* found the cheapest route every time.
+3. Decision gate (rule fixed before the test results were seen):
+       gate_check2    check 2: Route 3 (ML) passes fewer real crimes than
+                      Route 2 (counts) -- paired bootstrap range entirely
+                      below 0 -- for about the same extra distance
+       decision_gate  Route 3 becomes the main safer route only if check 1
+                      (risk_model, --final-test) and check 2 both pass;
+                      otherwise Route 2 is the default
+4. User paths (evaluate_presets, summarize_presets): the app's paths on the
+   same trips; decide_crime_source applies the counts-vs-ML rule.
+
+scripts/04_evaluate_routes.py and scripts/compare_presets.py save the results.
 """
 
 from __future__ import annotations

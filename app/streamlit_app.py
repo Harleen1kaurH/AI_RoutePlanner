@@ -1,7 +1,5 @@
 """Phase 7: demo app.
 
-Owner: UI person
-
 Run:  streamlit run app/streamlit_app.py
 Settings: app/app_config.py (demo trips, path names and colours, ...) and
           .streamlit/config.toml (colours and fonts).
@@ -13,7 +11,7 @@ What the page does -
                            that avoid incidents re-route around it ("Reset
                            incidents" undoes it).
     Or pick a ready-made demo trip.
-  - The team's three paths are drawn: Shortest, Fewest past incidents and
+  - The three user paths are drawn: Shortest, Fewest past incidents and
     Best lit (routing.user_routes), with a table and one sentence per path.
 
 Process - every time the user clicks or presses a button,
@@ -89,7 +87,7 @@ def load_resources() -> DemoData:
         )
 
     # The user paths use the ML risk (config.USER_CRIME_SOURCE). It is read
-    # with the team's read_node_table. If the file is missing or doesn't fit, the app still runs, user_routes
+    # with street_graph.read_node_table. If the file is missing or doesn't fit, the app still runs, user_routes
     # falls back to past crime counts, and the sidebar shows why.
     try:
         node_risk = street_graph.read_node_table(config.NODE_RISK_DEMO, G)
@@ -139,7 +137,7 @@ def to_latlon(x: float, y: float) -> tuple[float, float]:
 
 
 def snap_to_node(G: nx.MultiDiGraph, lat: float, lon: float) -> int:
-    """The start/end intersection for a map point, using the team's
+    """The start/end intersection for a map point, using
     routing.nearest_node: a corner within 15 m, otherwise the nearer end of
     the nearest street. Raises ValueError if the point is farther than
     config.ROUTE_SNAP_MAX_M (200 m) from every street (outside the map)."""
@@ -235,7 +233,7 @@ def snap_point(G: nx.MultiDiGraph, lat: float, lon: float) -> int | None:
 def pick_points(G: nx.MultiDiGraph, lat: float, lon: float) -> str | None:
     """A click in "Picks start / end" mode: 1st click = start, 2nd = end,
     3rd = a new start (the old trip is cleared). Each point is snapped to the
-    nearest intersection with the team's routing.nearest_node and named after
+    nearest intersection with routing.nearest_node and named after
     its street(s) for the sidebar.
 
     Returns a short message if the click was not used, else None.
@@ -371,7 +369,7 @@ INCIDENT_ATTRIBUTES: tuple[str, ...] = ("past_crimes", "crime_score", "model_ris
 
 
 def add_incident(data: DemoData, node: int) -> None:
-    """A map click: record a fake incident at an intersection with the team's
+    """A map click: record a fake incident at an intersection with
     routing.add_incident, so the paths that avoid crime re-route around it.
     Edits data.G in place. The Shortest path never changes (it only uses length).
 
@@ -404,7 +402,7 @@ def reset_incidents(data: DemoData) -> None:
 # 6. The three paths and their numbers
 
 def compute_paths(data: DemoData, source: int, target: int) -> dict[PathName, Route]:
-    """The team's three user paths, keyed "shortest", "fewest_incidents",
+    """The three user paths (routing.user_routes), keyed "shortest", "fewest_incidents",
     "best_lit" 
 
     Streamlit re-runs the page for every click A* over the whole city takes a moment, so the last answer is
@@ -427,7 +425,7 @@ def path_table(routes: dict[PathName, Route], described: dict[PathName, dict]) -
     and isolated metres. A "Note" flags paths longer than
     config.MAX_DETOUR_RATIO x the shortest.
 
-    `described` is the team's routing.describe_user_routes, so the app, the
+    `described` comes from routing.describe_user_routes, so the app, the
     sentences and the report use one definition. "Past incidents" = past
     crimes at the corners the path passes (the streets' past_crimes).
     """
@@ -450,7 +448,7 @@ def path_table(routes: dict[PathName, Route], described: dict[PathName, dict]) -
 
 
 def path_summaries_html(routes: dict[PathName, Route], described: dict[PathName, dict]) -> str:
-    """The legend and the team's sentence for each path, as one list: a colour
+    """The legend and the comparison sentence for each path, as one list: a colour
     swatch matching the map, the path's name, then its sentence"""
     items = []
     for name in routes:
@@ -533,7 +531,7 @@ def node_latlon(G: nx.MultiDiGraph, node: int) -> tuple[float, float]:
 
 def path_latlon(G: nx.MultiDiGraph, name: PathName, route: Route) -> list[list[tuple[float, float]]]:
     """The path as (lat, lon) lines, one per street, following the real
-    street shapes. Uses the team's evaluation.route_line with the path's own
+    street shapes. Uses evaluation.route_line with the path's own
     weights, so where two corners are joined by several streets, the one A*
     actually chose is drawn. folium draws a list of lines as one path."""
     weights = Weights() if name == "shortest" else routing.preset_weights(name, route.risk_source)

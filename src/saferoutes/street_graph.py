@@ -1,7 +1,5 @@
 """Phase 2: street graph, crime snapping, and safety numbers on every street.
 
-Owner: Data person
-
 No machine learning here. Inputs: config.RAW_OSM_GRAPH (from scripts/00_download_osm.py),
         config.CRIME_CLEAN, config.LIGHTS_CLEAN (Phase 1, required),
         config.CALLS_CLEAN (Phase 1, optional: skipped with a warning if missing)
@@ -614,7 +612,7 @@ def run(graphs: dict[date, Path] = config.STREET_GRAPHS) -> nx.MultiDiGraph:
         # matches if the map changed, so read_node_table will refuse it.
         warnings.warn(
             f"Skipping calls for service: {config.CALLS_CLEAN} not found "
-            f"(no {config.CALL_COUNTS_MONTHLY.name} is made; Phase 3 must leave out the calls features).",
+            f"(no {config.CALL_COUNTS_MONTHLY.name} is made; Phase 3 then leaves out the calls features).",
             stacklevel=2,
         )
 

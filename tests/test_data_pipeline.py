@@ -5,6 +5,7 @@ Run:  pytest
 
 from __future__ import annotations
 
+import geopandas as gpd
 import pandas as pd
 import pytest
 
@@ -14,6 +15,7 @@ DOWNTOWN = (367966.7, 5031560.6)   # Elgin & Laurier, MTM zone 9
 
 
 def _crime_row(**overrides: object) -> dict[str, object]:
+    """One raw crime row in the police file's format, with any column overridden."""
     row: dict[str, object] = {
         "OBJECTID": 1,
         "Occurred Date": "7/14/2025 5:00:00 AM",
@@ -32,6 +34,7 @@ def _crime_row(**overrides: object) -> dict[str, object]:
 
 @pytest.fixture
 def raw_crime() -> pd.DataFrame:
+    """Six raw crime rows: three to keep (night assault, daytime theft, hour 0) and three to drop."""
     return pd.DataFrame([
         _crime_row(OBJECTID=1),                                    # night assault -> label
         _crime_row(OBJECTID=2, **{"Occurred Hour": 1400,           # daytime property crime
@@ -45,6 +48,8 @@ def raw_crime() -> pd.DataFrame:
 
 
 def test_clean_crime_flags(raw_crime: pd.DataFrame) -> None:
+    """clean_crime sets is_person, is_night, hour and the occurred date correctly, and treats hour 0 as
+    unknown."""
     clean, _ = data_pipeline.clean_crime(raw_crime)
     by_id = clean.set_index("offence_id")
 
@@ -59,6 +64,7 @@ def test_clean_crime_flags(raw_crime: pd.DataFrame) -> None:
 
 
 def test_clean_crime_drops_and_report(raw_crime: pd.DataFrame) -> None:
+    """Rows with no location, before 2018 or outside Ottawa are dropped and counted by reason."""
     clean, report = data_pipeline.clean_crime(raw_crime)
     assert set(clean["offence_id"]) == {1, 2, 3}
     assert report.rows_in == 6 and report.rows_out == 3
@@ -68,12 +74,14 @@ def test_clean_crime_drops_and_report(raw_crime: pd.DataFrame) -> None:
 
 
 def test_clean_crime_output_is_in_metres(raw_crime: pd.DataFrame) -> None:
+    """Cleaned crimes are in config.CRS_METRES with the original x / y."""
     clean, _ = data_pipeline.clean_crime(raw_crime)
     assert clean.crs.to_string() == config.CRS_METRES
     assert clean.geometry.iloc[0].x == pytest.approx(DOWNTOWN[0])
 
 
 def test_clean_lights_converts_and_drops() -> None:
+    """Lights are converted from Web Mercator to metres; rows with no or bad positions are dropped."""
     raw = pd.DataFrame({
         "OBJECTID": [1, 2, 3],
         "LIGHT_TYPE": ["SL", "PL", "SL"],
@@ -92,6 +100,7 @@ def test_clean_lights_converts_and_drops() -> None:
 
 
 def test_clean_stops() -> None:
+    """Bus stops keep their code, shelter and bench; stops with no location or outside Ottawa are dropped."""
     raw = pd.DataFrame({
         "X": [0.0] * 4, "Y": [0.0] * 4,                     # not used: lat/lon are
         "FID": [1, 2, 3, 4],
@@ -117,6 +126,7 @@ def test_clean_stops() -> None:
 
 
 def test_clean_calls() -> None:
+    """Calls get night (midnight included), urgent and citizen flags; bad rows are dropped."""
     # Web Mercator x/y near downtown Ottawa
     base = {"Received Date": "1/4/2021 5:00:00 AM", "Neighbourhood": "Centretown",
             "Intersection": "ELGIN ST, LAURIER AVE W", "x": -8425000.0, "y": 5686500.0}
@@ -140,6 +150,7 @@ def test_clean_calls() -> None:
 
 
 def test_clean_venues() -> None:
+    """Bars are de-duplicated, projected to metres, and ones outside Ottawa are dropped."""
     import geopandas as gpd
     from shapely.geometry import Point
 
@@ -173,6 +184,7 @@ def _fake_city() -> "gpd.GeoDataFrame":
 
 
 def test_make_study_area_cuts_to_city_and_adds_margin() -> None:
+    """The study area is the box plus the margin, cut to the City boundary."""
     import geopandas as gpd
     from shapely.geometry import Point
 
@@ -197,6 +209,7 @@ def test_make_study_area_cuts_to_city_and_adds_margin() -> None:
 
 
 def test_make_study_area_no_overlap_is_an_error() -> None:
+    """A City boundary that misses the study box raises ValueError."""
     import geopandas as gpd
     from shapely.geometry import box
 
@@ -206,6 +219,7 @@ def test_make_study_area_no_overlap_is_an_error() -> None:
 
 
 def test_clean_crime_drops_outside_study_area(raw_crime: pd.DataFrame) -> None:
+    """Crimes outside the study area are dropped under their own reason."""
     from shapely.geometry import Point
 
     # a study area of 1 km around downtown; crime 7 is in Ottawa but 10 km away

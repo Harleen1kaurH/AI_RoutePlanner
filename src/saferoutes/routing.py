@@ -1,13 +1,36 @@
-"""Phase 5: costs, heuristic, A* search and the three routes.
+"""Phase 5: costs, heuristic, A* search, the routes and the user paths.
 
-Owner: Routing person
+The map is a graph: intersections are nodes, street segments are edges. Each
+street gets a cost, and A* finds the route with the lowest total cost.
 
-Route 1 (risk_source="none"):   cost = length
-Route 2 (risk_source="counts"): cost = length * (1 + w_crime*crime_score
-                                                 + w_dark*darkness
-                                                 + w_isolated*isolated)
-Route 3 (risk_source="model"):  same as Route 2, but crime_score is replaced
-                                by model_risk_score.
+Cost of one street (edge_cost):
+    Route 1 (risk_source="none"):   cost = length
+    Route 2 (risk_source="counts"): cost = length * (1 + w_crime*crime_score
+                                                     + w_dark*darkness
+                                                     + w_isolated*isolated)
+    Route 3 (risk_source="model"):  same as Route 2, but crime_score is replaced
+                                    by model_risk_score (the ML risk).
+Every penalty is >= 0, so a street always costs at least its length.
+
+A* (astar, our own implementation): a priority queue ordered by cost so far +
+an estimate of the cost left. The estimate is the straight-line distance to
+the end times heuristic_factor(G), the smallest street length / straight-line
+ratio in the graph. It never overestimates, so A* returns the cheapest route;
+dijkstra_cost checks this.
+
+What is in this file:
+    inputs          attach_model_risk (puts the ML risk on the streets),
+                    nearest_node (a map point -> start/end intersection)
+    search          edge_cost, straight_line_heuristic, heuristic_factor,
+                    astar, dijkstra_cost
+    Routes 1-3      shortest_route, safer_route_counts, safer_route_model,
+                    three_routes (the evaluation, weights config.DEFAULT_WEIGHTS)
+    user paths      user_routes ("shortest", "fewest_incidents", "best_lit"),
+                    preset_weights, preset_route, describe_user_routes
+                    (weights config.PRESET_WEIGHTS, source config.USER_CRIME_SOURCE)
+    live incidents  add_incident (the demo's "add incident": raises the crime
+                    numbers around one corner so the paths re-route)
+    describing      route_stats, compare_to_shortest (the app's sentences)
 """
 
 from __future__ import annotations
@@ -48,6 +71,7 @@ class Weights:
     isolated: float = config.DEFAULT_WEIGHTS["isolated"]
 
     def __post_init__(self) -> None:
+        """Refuse negative weights."""
         # A negative weight could make a street cheaper than its length, which
         # breaks the straight-line heuristic (A* could miss the best route).
         if min(self.crime, self.dark, self.isolated) < 0:
@@ -237,6 +261,8 @@ def astar(
     gx, gy = G.nodes[target]["x"], G.nodes[target]["y"]
 
     def guess(n) -> float:                # = straight_line_heuristic(G, n, target)
+        """Admissible estimate of the cost left from n to the target: straight-line distance x
+        heuristic_factor."""
         return factor * math.hypot(gx - G.nodes[n]["x"], gy - G.nodes[n]["y"])
 
     queue = [(guess(source), next(tie), source)]
@@ -275,6 +301,7 @@ def dijkstra_cost(
     the cheapest of several parallel streets, exactly like astar()."""
 
     def cost(u, v, streets) -> float:     # streets = {key: attribute dict} for every u -> v street
+        """Cost of going from u to v: the cheapest of the parallel streets, as in astar()."""
         return min(edge_cost(edge, weights, risk_source) for edge in streets.values())
 
     return nx.dijkstra_path_length(G, source, target, weight=cost)
@@ -297,8 +324,7 @@ def safer_route_model(
 ) -> Route:
     """Route 3: same formula as Route 2, crime number from the ML model.
 
-    The graph must already have model_risk_score on its streets: load a
-    scored graph (config.STREET_GRAPH_EVAL_ML / _DEMO_ML) or run
+    The graph must already have model_risk_score on its streets: run
     attach_model_risk first.
     """
     first_edge = next(iter(G.edges(data=True)), (None, None, {}))[2]
@@ -539,12 +565,3 @@ def _build_route(
     nodes.reverse()
     return Route(nodes=nodes, risk_source=risk_source, length_m=length, cost=cost,
                  nodes_expanded=nodes_expanded)
-
-
-def pareto_routes(G: nx.MultiDiGraph, source: int, target: int) -> list[Route]:
-    """OPTIONAL (only if Routes 1-3 are done by Nov 27).
-
-    Multi-objective A*: keep distance, crime and darkness as separate totals
-    and return every route that no other route beats on all of them.
-    """
-    raise NotImplementedError
