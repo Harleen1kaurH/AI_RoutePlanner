@@ -8,7 +8,7 @@ Makes: results/preset_results.csv, preset_summary.csv, preset_decision.csv
 
 Paths: shortest; fewest past incidents and best lit, each with the counts and
 the ML crime source. The rule picks the crime source for "fewest past
-incidents"; the team then sets config.USER_CRIME_SOURCE.
+incidents"; the source the app uses is set in config.USER_CRIME_SOURCE.
 """
 
 import geopandas as gpd

@@ -1,9 +1,9 @@
 """Settings for the demo app (app/streamlit_app.py).
 
-Everything we might want to change about the page lives here: demo trips,
+Everything about the page that can be changed lives here: demo trips,
 where the map opens, what a map click does, the paths' names and colours, and
 the page's name, line and background picture. The page's colours and fonts
-are in .streamlit/config.toml. The team's project settings (data paths,
+are in .streamlit/config.toml. The project's settings (data paths,
 dates, routing weights) stay in src/saferoutes/config.py.
 """
 
@@ -27,7 +27,7 @@ MAP_START_ZOOM: int = 15
 
 # Ready-made demo trips: name -> ((start lat, lon), (end lat, lon)).
 # Picked by trying trips between well-known places. Re-checked with the
-# team's three paths (Dec 6 data): on each, "Fewest past incidents" and
+# three user paths (Dec 6 data): on each, "Fewest past incidents" and
 # "Best lit" clearly differ from the shortest and stay within the 25% detour.
 PRESET_TRIPS: dict[str, tuple[tuple[float, float], tuple[float, float]]] = {
     "Carleton University → Lansdowne Park": ((45.3876, -75.6960), (45.3986, -75.6838)),
@@ -68,7 +68,7 @@ NAMED_ROAD_TYPES: set[str] = {
 INCIDENTS_PER_CLICK: int = 1
 
 # Name and colour of each path, as shown on the page (table headings, legend,
-# map tooltips). The keys are the team's (routing.user_routes). All solid lines:
+# map tooltips). The keys are those of routing.user_routes. All solid lines:
 #   Shortest     blue   (blue means fast)
 #   Fewest Past  green  (green means safe)
 #   Best Lit     yellow (the colour of street light)
@@ -95,7 +95,7 @@ TILE_FILTER: str = "invert(100%) hue-rotate(180deg) saturate(0.35) brightness(0.
 # ---------- Page look (see also .streamlit/config.toml for colours and fonts) ----------
 APP_NAME: str = "Ottawa SafeWalk"
 EYEBROW: str = "Safer cities. Brighter nights."       # small gold line above the title
-# The team's background picture, unchanged. Served from app/static/
+# Background picture of the page. Served from app/static/
 # (server.enableStaticServing in .streamlit/config.toml).
 BACKGROUND_URL: str = "app/static/midnight_gold_background.png"
 GOLD: str = "#E7B85C"

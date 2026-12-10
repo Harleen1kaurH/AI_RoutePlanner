@@ -45,11 +45,13 @@ def _counts(rows: list[tuple[int, str, int]]) -> pd.DataFrame:
 
 
 def _lights(xy: list[tuple[float, float]]) -> gpd.GeoDataFrame:
+    """Street lights at the given positions, in metres."""
     return gpd.GeoDataFrame({"light_id": range(len(xy))}, geometry=[Point(x, y) for x, y in xy],
                             crs=config.CRS_METRES)
 
 
 def _grid(counts: pd.DataFrame, n_nodes: int = 4) -> risk_model.MonthlyGrid:
+    """The monthly crime grid for the test intersections."""
     return risk_model.monthly_grid(counts, np.arange(n_nodes), risk_model.CRIME_COUNT_COLUMNS)
 
 
@@ -57,11 +59,13 @@ def _grid(counts: pd.DataFrame, n_nodes: int = 4) -> risk_model.MonthlyGrid:
 # Dates
 # ---------------------------------------------------------------------------
 def test_make_cutoffs_monthly_inclusive() -> None:
+    """Cut-offs fall on the 1st of every month, both ends included."""
     cutoffs = risk_model.make_cutoffs(date(2024, 11, 1), date(2025, 2, 1))
     assert cutoffs == [date(2024, 11, 1), date(2024, 12, 1), date(2025, 1, 1), date(2025, 2, 1)]
 
 
 def test_table_cutoffs_cover_train_to_test_plus_demo() -> None:
+    """The table's cut-offs run from the first training cut-off to the demo cut-off."""
     cutoffs = risk_model.table_cutoffs()
     assert cutoffs[0] == config.TRAIN_FIRST_CUTOFF
     assert config.VALIDATION_CUTOFF in cutoffs and config.TEST_CUTOFF in cutoffs
@@ -72,6 +76,7 @@ def test_table_cutoffs_cover_train_to_test_plus_demo() -> None:
 # Time features and labels
 # ---------------------------------------------------------------------------
 def test_windows_count_only_months_before_the_cutoff() -> None:
+    """Time features count only months before the cut-off, never the cut-off month itself."""
     counts = _counts([(0, "2024-12", 1), (0, "2024-10", 2), (0, "2024-02", 4), (0, "2023-06", 8),
                       (0, "2025-01", 100)])          # the cut-off month itself: never a feature
     G = _row_map()
@@ -108,6 +113,7 @@ def test_crimes_at_or_after_the_cutoff_change_only_the_label() -> None:
 
 
 def test_labels_are_missing_when_the_label_months_pass_the_data_end() -> None:
+    """Labels are missing when the 3 label months go past the end of the data."""
     label, n_future = risk_model.build_labels(_grid(_counts([(0, "2025-12", 1)])), config.DEMO_CUTOFF)
     assert np.isnan(label).all() and np.isnan(n_future).all()
     label, _ = risk_model.build_labels(_grid(_counts([(0, "2025-12", 1)])), config.TEST_CUTOFF)
@@ -118,6 +124,8 @@ def test_labels_are_missing_when_the_label_months_pass_the_data_end() -> None:
 # Static features
 # ---------------------------------------------------------------------------
 def test_static_features_from_streets_and_points() -> None:
+    """Lighting, street-form and point features are computed per intersection, with duplicate poles counted
+    once."""
     G = _row_map()
     G.add_node(4, x=X0, y=Y0 + 100, street_count=1)
     for u, v in [(0, 4), (4, 0)]:
@@ -138,6 +146,7 @@ def test_static_features_from_streets_and_points() -> None:
 
 
 def test_training_table_has_every_node_at_every_cutoff() -> None:
+    """The training table has one row per intersection per cut-off, and leaves out missing optional groups."""
     inputs = risk_model.Inputs(G=_row_map(), crime_counts=_counts([(0, "2024-06", 1)]), lights=_lights([]))
     cutoffs = [date(2025, 1, 1), date(2025, 2, 1), config.DEMO_CUTOFF]
 
@@ -155,6 +164,7 @@ def test_training_table_has_every_node_at_every_cutoff() -> None:
 # Splits
 # ---------------------------------------------------------------------------
 def _table_for(cutoffs: list[date], n_nodes: int = 2) -> pd.DataFrame:
+    """A minimal table with one row per node per cut-off."""
     return pd.DataFrame({
         "node_id": np.tile(np.arange(n_nodes), len(cutoffs)),
         "cutoff": np.repeat(pd.to_datetime(cutoffs), n_nodes),
@@ -163,6 +173,8 @@ def _table_for(cutoffs: list[date], n_nodes: int = 2) -> pd.DataFrame:
 
 
 def test_split_by_cutoff_and_labelled_before() -> None:
+    """Rows split into train, validation and test by cut-off; labelled_before keeps rows whose labels end
+    in time."""
     table = _table_for(risk_model.make_cutoffs(config.TRAIN_FIRST_CUTOFF, config.TEST_CUTOFF))
 
     train, validation, test = risk_model.split_by_cutoff(table)
@@ -178,6 +190,7 @@ def test_split_by_cutoff_and_labelled_before() -> None:
 # Scores
 # ---------------------------------------------------------------------------
 def test_pai_simple_case() -> None:
+    """PAI = share of crimes in the top 5% divided by 0.05."""
     scores = np.arange(100, 0, -1.0)                 # row 0 riskiest
     n_future = np.zeros(100)
     n_future[:5] = 1                                 # all crimes in the top 5
@@ -186,6 +199,7 @@ def test_pai_simple_case() -> None:
 
 
 def test_pai_splits_tied_scores_fairly() -> None:
+    """Tied scores at the 5% line count in proportion, like a random tie-break."""
     # 10 rows all tied, top 5% = half a row: expect the average over random tie-breaks
     scores = np.zeros(10)
     n_future = np.array([2.0] + [0.0] * 9)
@@ -193,6 +207,7 @@ def test_pai_splits_tied_scores_fairly() -> None:
 
 
 def test_evaluate_scores_and_bootstrap() -> None:
+    """A good score beats noise on AUC, and its bootstrap range is entirely above noise."""
     rng = np.random.default_rng(0)
     labels = rng.random(2000) < 0.1
     good = labels + rng.normal(0, 0.5, 2000)
@@ -208,6 +223,7 @@ def test_evaluate_scores_and_bootstrap() -> None:
 
 
 def test_platt_calibration_fixes_inflated_probabilities() -> None:
+    """Platt scaling turns inflated probabilities into ones that pass the calibration check."""
     rng = np.random.default_rng(1)
     true_p = rng.uniform(0.01, 0.2, 20000)
     labels = rng.random(20000) < true_p
@@ -224,6 +240,7 @@ def test_platt_calibration_fixes_inflated_probabilities() -> None:
 # Health-check rules
 # ---------------------------------------------------------------------------
 def test_suspect_leakage_compares_with_the_best_single_feature() -> None:
+    """Leakage is suspected only when the model removes most of the error left by the best feature."""
     # best single 0.956 leaves error 0.044; share 0.2 -> suspect if model error < 0.0088 (AUC > 0.9912)
     assert not risk_model.suspect_leakage(0.987, 0.956, error_share=0.2)
     assert risk_model.suspect_leakage(0.995, 0.956, error_share=0.2)
@@ -232,12 +249,14 @@ def test_suspect_leakage_compares_with_the_best_single_feature() -> None:
 
 
 def test_single_feature_aucs_take_either_direction() -> None:
+    """A feature that ranks backwards still counts as AUC 1; a constant one is 0.5."""
     table = pd.DataFrame({"label": [0, 0, 1, 1], "up": [1, 2, 3, 4], "down": [4, 3, 2, 1], "flat": [5, 5, 5, 5]})
     singles = risk_model.single_feature_aucs(table, ["flat", "down", "up"]).set_index("feature")["auc"]
     assert singles["up"] == 1.0 and singles["down"] == 1.0 and singles["flat"] == 0.5
 
 
 def test_active_rows_and_active_scores() -> None:
+    """Rows are active only with past crime or calls, and active-row AUC ignores quiet corners."""
     table = pd.DataFrame({"pn_12m": [0, 0, 2, 0, 1], "all_12m": [0, 3, 0, 0, 1], "lights_50m": [9, 0, 0, 9, 0]})
     active = risk_model.active_rows(table)
     assert list(active) == [False, True, True, False, True]          # lighting doesn't make a row active
@@ -249,6 +268,7 @@ def test_active_rows_and_active_scores() -> None:
 
 
 def test_shuffled_label_check_needs_a_clear_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real model must beat every shuffled-label run by at least the minimum gap."""
     aucs = iter([0.17, 0.20, 0.19])
     monkeypatch.setattr(risk_model, "shuffled_label_auc", lambda *args: next(aucs))
     check = risk_model.shuffled_label_check(None, None, None, [], real_auc=0.987, seeds=(1, 2, 3), min_gap=0.2)
@@ -282,6 +302,7 @@ def _synthetic_table(n_nodes: int = 300, cutoffs: list[date] | None = None, seed
 @pytest.mark.parametrize("spec", [risk_model.ModelSpec("logistic", {"C": 1.0}),
                                   risk_model.ModelSpec("boosting", {"max_iter": 30, "min_samples_leaf": 20})])
 def test_models_learn_the_signal(spec: risk_model.ModelSpec) -> None:
+    """Each candidate model learns a planted signal well above chance."""
     train = _synthetic_table(seed=0)
     validation = _synthetic_table(seed=1, cutoffs=[date(2025, 7, 1)])
     features = risk_model.all_features()
@@ -293,6 +314,7 @@ def test_models_learn_the_signal(spec: risk_model.ModelSpec) -> None:
 
 
 def test_predict_node_risk_covers_every_node_and_averages_one() -> None:
+    """Risk is predicted for every intersection, and risk_score averages 1."""
     G = nx.MultiDiGraph(crs=config.CRS_METRES)
     G.add_nodes_from(range(300))
     table = _synthetic_table()
@@ -357,6 +379,7 @@ def _fake_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed: int = 0)
 
 
 def test_run_end_to_end_and_test_only_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 3 runs end to end on fake data, and the test cut-off can be scored only once."""
     G = _fake_inputs(tmp_path, monkeypatch)
 
     with pytest.warns(UserWarning, match="not found"):          # calls, stops, venues are optional

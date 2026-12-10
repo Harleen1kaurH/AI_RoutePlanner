@@ -1,7 +1,5 @@
 """Phase 3: the machine learning model.
 
-Owner: ML person
-
 Predicts, for every intersection, the chance of at least one night-time
 crime against the person in the next config.LABEL_MONTHS (3) months.
 
@@ -70,9 +68,6 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 from saferoutes import config, street_graph
-
-# A score function takes (true labels, scores) and returns one number.
-MetricFn = Callable[[np.ndarray, np.ndarray], float]
 
 # Feature columns, grouped so we can remove one group at a time (ablation).
 # pn = night-time crimes against the person (the thing we predict).
@@ -167,12 +162,14 @@ def load_inputs() -> Inputs:
     lights = gpd.read_parquet(config.LIGHTS_CLEAN)
 
     def optional_node_table(path: Path) -> pd.DataFrame | None:
+        """Read an optional per-intersection file for this map, or warn and return None if it is missing."""
         if path.exists():
             return street_graph.read_node_table(path, G)
         warnings.warn(f"{path.name} not found: its features are left out.", stacklevel=3)
         return None
 
     def optional_points(path: Path) -> gpd.GeoDataFrame | None:
+        """Read an optional point file (bus stops, bars), or warn and return None if it is missing."""
         if path.exists():
             return gpd.read_parquet(path)
         warnings.warn(f"{path.name} not found: its features are left out.", stacklevel=3)
@@ -263,6 +260,8 @@ def _count_within(points_xy: np.ndarray, node_xy: np.ndarray, radius_m: float) -
 
 
 def _points_xy(points: gpd.GeoDataFrame) -> np.ndarray:
+    """The x, y coordinates of `points` as an (n, 2) array; refuses points that are not in
+    config.CRS_METRES."""
     if points.crs != config.CRS_METRES:
         raise ValueError(f"points are in {points.crs}, expected {config.CRS_METRES}")
     return np.column_stack([points.geometry.x, points.geometry.y])
@@ -458,6 +457,8 @@ class ModelSpec:
 
     @property
     def name(self) -> str:
+        """A readable name with the settings, e.g. 'boosting(learning_rate=0.05, ...)', used in logs and
+        tables."""
         settings = ", ".join(f"{k}={v}" for k, v in self.params.items())
         return f"{self.kind}({settings})"
 
@@ -645,6 +646,7 @@ def bootstrap_ci(
 # Calibration
 # ---------------------------------------------------------------------------
 def _logit(p: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    """log(p / (1 - p)), with p clipped away from 0 and 1 so the result stays finite."""
     p = np.clip(np.asarray(p, dtype=float), eps, 1 - eps)
     return np.log(p / (1 - p))
 
@@ -658,10 +660,12 @@ class PlattCalibrator:
 
     @classmethod
     def fit(cls, raw: np.ndarray, labels: np.ndarray) -> PlattCalibrator:
+        """Fit a and b on (raw score, label) pairs with a one-feature logistic regression on logit(raw)."""
         model = LogisticRegression(C=1e6, max_iter=1000).fit(_logit(raw).reshape(-1, 1), np.asarray(labels, int))
         return cls(float(model.coef_[0, 0]), float(model.intercept_[0]))
 
     def __call__(self, raw: np.ndarray) -> np.ndarray:
+        """Turn raw model scores into calibrated probabilities."""
         return 1 / (1 + np.exp(-(self.a * _logit(raw) + self.b)))
 
 
@@ -834,10 +838,12 @@ def log_run(row: dict[str, object], path: Path | None = None) -> None:
 # Running Phase 3
 # ---------------------------------------------------------------------------
 def _say(message: str, start: float) -> None:
+    """Print a progress message with the seconds since `start`."""
     print(f"[{time.time() - start:6.0f} s] {message}", flush=True)
 
 
 def _describe(rows: pd.DataFrame) -> str:
+    """Short description of a set of rows: first and last cut-off and the number of rows."""
     return (f"cut-offs {rows['cutoff'].min():%Y-%m-%d} .. {rows['cutoff'].max():%Y-%m-%d} "
             f"({len(rows):,} rows)")
 
@@ -853,7 +859,7 @@ def run(final_test: bool = False, rerun_test: bool = False) -> dict[str, object]
     if final_test and config.TEST_SCORES.exists() and not rerun_test:
         raise RuntimeError(
             f"{config.TEST_SCORES} already exists: the test cut-off is scored ONCE. "
-            "Use --rerun-test only if the team agrees (the re-run is logged).")
+            "Use --rerun-test to score it again (the re-run is logged).")
     start = time.time()
 
     # 1. Inputs and the training table

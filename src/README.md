@@ -1,11 +1,11 @@
 # `src/`: the project's code
 
-Everything in here is one Python package, **`saferoutes`**. Each file is one phase of the project. The files only **define** functions; the scripts in `scripts/` (and the demo in `app/`) **call** them.
+Everything in here is one Python package, **`saferoutes`**. Each file is one phase of the project (plus `config.py` for the settings). The files only **define** functions; the scripts in `scripts/` and the demo in `app/` **call** them.
 
 Any script, test or the app can use the code with:
 
 ```python
-from saferoutes import config, data_pipeline, street_graph, risk_model, routing, evaluation
+from saferoutes import config, data_pipeline, street_graph, risk_model, routing, tuning, evaluation
 ```
 
 This works after the one-time `pip install -e .` from the project folder (see the main README).
@@ -25,12 +25,14 @@ Each file reads the files the previous one saved, and saves files for the next o
                                                │                     │
                                                ▼                     ▼
                                           routing.py  ◄──────────────┘
-                                          Phase 5: A*, three routes
+                                          Phase 5: A*, the three routes,
+                                          the user paths, live incidents
                                                │
-                                ┌──────────────┴──────────────┐
-                                ▼                             ▼
-                         evaluation.py                 app/streamlit_app.py
-                         Phase 6: 100 test trips       Phase 7: demo map
+                          ┌────────────────────┼─────────────────────┐
+                          ▼                    ▼                     ▼
+                     tuning.py           evaluation.py        app/streamlit_app.py
+                     Phase 5: pick       Phase 6: 100 test     Phase 7: demo map
+                     the weights         trips + Phase 4 gate  (the user paths)
 ```
 
 | Script | Calls | Phase |
@@ -38,32 +40,31 @@ Each file reads the files the previous one saved, and saves files for the next o
 | `scripts/00_download_osm.py` | `data_pipeline.make_study_area` + OSMnx | 1, step 1: study area, map, bars, areas (once, needs internet) |
 | `scripts/01_prepare_data.py` | `data_pipeline.run()` | 1, step 2: clean and cut to the study area |
 | `scripts/02_build_graph.py` | `street_graph.run()` | 2 |
-| `scripts/03_train_model.py` | functions in `risk_model` | 3 |
-| `scripts/tune_weights.py` | `tuning.run()` | 5: pick the shared weights for Routes 2 and 3 (before Phase 6) |
-| `scripts/04_evaluate_routes.py` | functions in `evaluation` (which uses `routing`) | 6 |
-| `app/streamlit_app.py` | functions in `routing` | 7 |
+| `scripts/03_train_model.py` | `risk_model.run()` | 3 (with `--final-test`: also the one-time test score, Phase 4 check 1) |
+| `scripts/tune_weights.py` | `tuning.run()` | 5: pick the shared weights of Routes 2 and 3 |
+| `scripts/tune_presets.py` | `tuning.run_presets()` | 5: pick the weights of the two user paths |
+| `scripts/04_evaluate_routes.py` | functions in `evaluation` (which use `routing`) | 6 + Phase 4 check 2 and the decision gate |
+| `scripts/compare_presets.py` | `evaluation.evaluate_presets`, `decide_crime_source` | 6: the user paths on the test trips, counts vs ML |
+| `scripts/diagnose_presets.py` | `evaluation.sample_trips`, `routing` | 6: test-period crimes at the corners each user path walks through |
+| `app/streamlit_app.py` | `routing.user_routes`, `describe_user_routes`, `add_incident` | 7 |
 
 ---
 
 ## 2. The files one by one
 
-Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body still `raise NotImplementedError`)
+### `config.py`: shared settings
 
-### `config.py`: shared settings ✅
-
-**What it does:** holds every decision from the project plan in one place: file paths, coordinate systems, night hours, cut-off dates, distances, weights, the study area. Contains no functions.
+**What it does:** holds every setting in one place: file paths (with each file's columns), coordinate systems, night hours, cut-off dates, distances, model settings, routing weights, the study area. Contains no functions.
 
 **Input:** nothing. **Output:** values like `config.NIGHT_HOURS` or `config.CRIME_CLEAN`, imported by every other file.
 
-**Rule:** never type a setting or file path directly in your code; add it here and use `config.NAME`. Agree with the team before changing a value.
+**Rule:** no other file types a setting or file path directly; they all use `config.NAME`, so a value changed here changes everywhere.
 
 ---
 
-### `data_pipeline.py`: Phase 1, load and clean ✅
+### `data_pipeline.py`: Phase 1, load and clean
 
-**Owner:** Data person
-
-**What it does:** builds the study area (the team's box + 1 km margin, cut to the City of Ottawa boundary, so Gatineau is removed); then reads each raw download, keeps the columns we need, fixes formats (dates, hours, yes/no flags), converts every location to metres (EPSG:2951), drops bad rows **and rows outside the study area** while counting why, and saves clean tables. After Phase 1, every table covers exactly the same area as the map.
+**What it does:** builds the study area (the study-area box + 1 km margin, cut to the City of Ottawa boundary, so Gatineau is removed); then reads each raw download, keeps the columns we need, fixes formats (dates, hours, yes/no flags), converts every location to metres (EPSG:2951), drops bad rows **and rows outside the study area** while counting why, and saves clean tables. After Phase 1, every table covers exactly the same area as the map.
 
 **Input** (`data/raw/`):
 
@@ -93,13 +94,11 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 
 ---
 
-### `street_graph.py`: Phase 2, map and safety numbers 🟡
-
-**Owner:** Data person
+### `street_graph.py`: Phase 2, map and safety numbers
 
 **What it does:** loads the OpenStreetMap walking network (already cut to the study area in Phase 1), converts it to metres, keeps the largest connected piece, attaches every crime and call to its nearest intersection, counts them per intersection per month, and puts safety numbers on every street. **No machine learning.**
 
-**Input:** `data/raw/osm_walk_raw.graphml` (from `00_download_osm.py`), `crime_clean`, `lights_clean`, and optionally `calls_clean` (skipped with a warning if missing; then no `call_counts_monthly` is made and Phase 3 must leave out the calls features).
+**Input:** `data/raw/osm_walk_raw.graphml` (from `00_download_osm.py`), `crime_clean`, `lights_clean`, and optionally `calls_clean` (skipped with a warning if missing; then no `call_counts_monthly` is made and Phase 3 leaves out the calls features).
 
 **Output** (`data/processed/`):
 
@@ -110,9 +109,9 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 | `crime_counts_monthly.parquet` | node_id, month, n_person_night, n_all, n_property, n_mischief, n_theft |
 | `call_counts_monthly.parquet` | node_id, month, n_calls_night_citizen, n_calls_night_urgent, n_calls_all |
 
-**Main functions:** `load_osm_walk_graph` → `keep_largest_piece` → `snap_to_nodes` (crimes and calls) → `monthly_crime_counts`, `monthly_call_counts` → `add_light_features`, `add_street_type_features`, `add_crime_count_features` → `save_graph`. `load_graph` reads the saved graph back for later phases.
+**Main functions:** `load_osm_walk_graph` → `merge_close_intersections` (corners closer than 10 m become one) → `keep_largest_piece` → `snap_to_nodes` (crimes and calls) → `monthly_crime_counts`, `monthly_call_counts` → `add_light_features`, `add_street_type_features`, `add_crime_count_features` (uses `street_scores`, which also makes the ML score) → `save_graph`. `load_graph` reads the saved graph back for later phases.
 
-**Map ID:** merging numbers the nodes 0, 1, 2, ..., so a node ID only means something for the map it came from. `street_graph.map_id(G)` hashes every node ID with its position; both graphs carry it as `G.graph["map_id"]`, and every file with a `node_id` column is saved with `save_node_table` (stamps the ID in the Parquet metadata) and read with `read_node_table` (raises if the ID differs). Phase 3 must save `training_table` and `node_risk_*` the same way.
+**Map ID:** merging numbers the nodes 0, 1, 2, ..., so a node ID only means something for the map it came from. `street_graph.map_id(G)` hashes every node ID with its position; both graphs carry it as `G.graph["map_id"]`, and every file with a `node_id` column is saved with `save_node_table` (stamps the ID in the Parquet metadata) and read with `read_node_table` (raises if the ID differs). Phase 3 saves `training_table` and `node_risk_*` the same way.
 
 **Drops:** everything Phase 2 receives is already inside the study area, so the only drop is "more than 30 m from an intersection" (put the count in the Phase 2 report).
 
@@ -122,9 +121,7 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 
 ---
 
-### `risk_model.py`: Phase 3, the ML model ✅
-
-**Owner:** ML person
+### `risk_model.py`: Phase 3, the ML model
 
 **What it does:** for every intersection, predicts the chance of at least one night-time crime against the person in the next 3 months. It builds the training table (features from **before** each cut-off date, label from **after** it), trains and compares three models (simple count, logistic regression, gradient boosting), runs health checks, calibrates the probabilities, and saves a risk number for every intersection.
 
@@ -164,9 +161,7 @@ Status: ✅ done · 🟡 stub (function names, inputs and outputs written; body 
 
 ---
 
-### `routing.py`: Phase 5, A* and the three routes 🟡
-
-**Owner:** Routing person
+### `routing.py`: Phase 5, A*, the routes and the user paths
 
 **What it does:** turns each street's numbers into a **cost** and uses A* to find the cheapest route. The three routes differ only in the cost:
 
@@ -182,43 +177,60 @@ Both crime numbers are made by the same function, `street_graph.street_scores`: 
 
 **Output:** `Route` objects in memory (list of intersections, length, cost, number of intersections A* explored). Nothing is saved to disk.
 
-**Main functions:** `attach_model_risk` (puts the ML risk on streets; run once per graph, then save to `STREET_GRAPH_EVAL_ML` / `STREET_GRAPH_DEMO_ML`), `nearest_node` (point → start/end intersection: a corner within 15 m, else the nearer end of the nearest street; returns the id and the snap distance; error if > 200 m from every street), `edge_cost`, `straight_line_heuristic`, `astar` (our own implementation; cheapest of parallel streets, loop streets skipped), `dijkstra_cost` (correctness check), `shortest_route`, `safer_route_counts`, `safer_route_model`, `three_routes`, `route_stats` (length, % lit, isolated metres, past-crime exposure) and `compare_to_shortest` (one sentence for the app, e.g. "25% more of the path length is lit (55% -> 80%)"), and optional `pareto_routes`.
+**A\* and its heuristic:** `astar` is our own implementation (a priority queue on cost so far + estimated cost left). The estimate is the straight-line distance to the end, times `heuristic_factor(G)`: the smallest street length ÷ straight line in the graph (0.9972 here). Merging close corners in Phase 2 made some streets slightly shorter than the straight line between their new ends; the factor keeps the estimate from ever overestimating, so A\* always finds the cheapest route. `dijkstra_cost` checks this on every evaluation route.
 
-**Checked by:** `tests/test_routing.py` (A* must give the same cost as Dijkstra).
+**Main functions:**
+
+| Group | Functions |
+|---|---|
+| Inputs | `attach_model_risk` (puts the ML risk on streets; run once after loading a graph), `nearest_node` (point → start/end intersection: a corner within 15 m, else the nearer end of the nearest street; error if > 200 m from every street) |
+| Search | `edge_cost`, `straight_line_heuristic`, `heuristic_factor`, `astar` (cheapest of parallel streets, loop streets skipped), `dijkstra_cost` (correctness check) |
+| Routes 1–3 (evaluation) | `shortest_route`, `safer_route_counts`, `safer_route_model`, `three_routes` (all use `config.DEFAULT_WEIGHTS`) |
+| User paths (app) | `user_routes` → "shortest", "fewest_incidents", "best_lit", with the weights in `config.PRESET_WEIGHTS` and the crime source in `config.USER_CRIME_SOURCE` (ML; falls back to counts if the ML scores are missing); `preset_weights`, `preset_route`, `describe_user_routes` (label, stats and sentence per path) |
+| Live incidents | `add_incident(G, node, count)`: raises past_crimes, crime_score and model_risk_score on the streets touching a corner by what `count` real incidents would add, so the next A\* run avoids it |
+| Describing a route | `route_stats` (length, % lit, isolated metres, past-crime exposure), `compare_to_shortest` (one sentence, e.g. "25% more of the path length is lit (55% -> 80%) … for 12% more walking") |
+
+**Checked by:** `tests/test_routing.py` (among others, A* must give the same cost as Dijkstra).
 
 **Used by:** `evaluation`, the app.
 
 ---
 
-### `tuning.py`: Phase 5, picking the weights ✅
-
-**Owner:** Routing person
+### `tuning.py`: Phase 5, picking the weights
 
 **What it does:** picks ONE set of weights (crime, dark, isolated) shared by Routes 2 and 3, by trying every combination in `config.TUNING_GRID` on 100 **practice** trips (seed `TUNING_SEED`, every Phase 6 trip removed). It measures only what the routes already know (length, lighting, isolation, past crimes), never the Oct–Dec 2025 crimes. A combination passes if both safer routes keep at least 90% of trips within 25% of the shortest; the passing one with the biggest average safety gain wins (ties: smaller weights).
 
 **Input:** `street_graph_eval.graphml`, `node_risk_eval.parquet`. **Output:** `results/weight_tuning.csv`; the winner is copied into `config.DEFAULT_WEIGHTS`.
 
-**Main functions:** `weight_grid`, `practice_trips` (uses `evaluation.sample_trips`), `tuning_table`, `pick_weights`, `run`.
+**User paths:** `run_presets` / `pick_preset` do the same for the two user paths (`scripts/tune_presets.py`), each with its own grid and goal (`config.PRESET_GRIDS`, `PRESET_GOALS`): *Fewest past incidents* avoids the most past crime, *Best lit* the most dark and isolated metres. They are tuned separately for counts and ML; the winners are in `config.PRESET_WEIGHTS`. Output: `results/preset_tuning.csv`.
+
+**Main functions:** `weight_grid`, `practice_trips` (uses `evaluation.sample_trips`), `tuning_table`, `pick_weights`, `run`, `pick_preset`, `run_presets`.
 
 ---
 
-### `evaluation.py`: Phase 6, testing the routes 🟡
+### `evaluation.py`: Phase 6, testing the routes (and the Phase 4 decision gate)
 
-**Owner:** Data person
+**What it does:** picks 100 random trips (start and end 0.5–3 km apart), builds all three routes for each (using only data from before Oct 1, 2025), and measures each route against **real night crimes against the person from Oct–Dec 2025** that the system never saw. Also checks A\* against Dijkstra on every route, and makes the decision-gate checks.
 
-**What it does:** picks 100 random night trips, builds all three routes for each (using only data from before Oct 1, 2025), and measures each route against **real crimes from Oct–Dec 2025** that the system never saw. Also checks A* against Dijkstra on every trip.
+**Measures per route:** length and % longer than the shortest, real crimes within 50 m (each counted once), % of length lit (≥ 3 lights per 100 m), isolated metres.
 
-**Input:** the graph (with ML risk attached), `crime_clean` (for the test-period crimes).
+**Phase 4, the decision gate** (rule fixed before the test results were seen): Route 3 (ML) becomes the main safer route only if **check 1** (the model beats the simple count on the test period: `risk_model`, `--final-test`) **and check 2** pass. Check 2 (`gate_check2`): Route 3 passes fewer real crimes than Route 2 (paired bootstrap range entirely below 0) for about the same extra distance (within 2 percentage points). Otherwise Route 2 is the default. All three routes are always built and reported.
 
-**Output** (saved by `scripts/04_evaluate_routes.py`):
+**User paths:** `evaluate_presets` measures the app's paths on the same trips; `decide_crime_source` applies the counts-vs-ML rule for "Fewest past incidents" (ties go to counts). The app's actual source is set in `config.USER_CRIME_SOURCE`.
 
-| File | Contents |
-|---|---|
-| `results/route_results.csv` | One row per (trip, route): length_m, extra_pct, crimes_passed, pct_lit, isolated_m |
-| `results/route_summary.csv` | Averages per route type: the report's main results table |
-| `results/astar_vs_dijkstra.csv` | A* cost vs Dijkstra cost for every trip and route |
+**Input:** `street_graph_eval.graphml` with the ML risk attached (`node_risk_eval.parquet`), `crime_clean` (for the test-period crimes).
 
-**Main functions:** `sample_trips`, `crimes_in_test_period`, `route_measures`, `evaluate_trips`, `summarize`, `check_astar_matches_dijkstra`.
+**Output:**
+
+| File | Made by | Contents |
+|---|---|---|
+| `results/route_results.csv` | `04_evaluate_routes.py` | One row per (trip, route): length_m, extra_pct, crimes_passed, pct_lit, isolated_m |
+| `results/route_summary.csv` | `04_evaluate_routes.py` | Averages per route type: the report's main results table |
+| `results/astar_vs_dijkstra.csv` | `04_evaluate_routes.py` | A\* cost vs Dijkstra cost for every trip and route |
+| `results/decision_gate_check2.csv`, `decision_gate.csv` | `04_evaluate_routes.py` | Check 2, and the final decision (reads check 1 from `decision_gate_check1.csv`) |
+| `results/preset_results.csv`, `preset_summary.csv`, `preset_decision.csv` | `compare_presets.py` | The user paths per trip, their averages, and the counts-vs-ML rule applied |
+
+**Main functions:** `sample_trips`, `crimes_in_test_period`, `route_line`, `route_measures`, `evaluate_trips`, `summarize`, `check_astar_matches_dijkstra`, `gate_check2`, `decision_gate`, `evaluate_presets`, `summarize_presets`, `decide_crime_source`.
 
 ---
 
@@ -227,29 +239,29 @@ Both crime numbers are made by the same function, `street_graph.street_scores`: 
 | File | Made by | Read by |
 |---|---|---|
 | `study_area.parquet` | `00_download_osm.py` (`data_pipeline.make_study_area`) | `data_pipeline.run()`, `00_download_osm.py --skip-graph` |
-| `crime_clean.parquet` | `data_pipeline` | `street_graph`, `evaluation` |
+| `crime_clean.parquet` | `data_pipeline` | `street_graph`, `evaluation`, the app (intersection names for its labels) |
 | `lights_clean.parquet` | `data_pipeline` | `street_graph`, `risk_model` |
 | `stops_clean.parquet` | `data_pipeline` | `risk_model` |
 | `calls_clean.parquet` | `data_pipeline` | `street_graph` |
 | `venues_clean.parquet` | `data_pipeline` | `risk_model` |
 | `street_graph_eval.graphml` | `street_graph` | `risk_model`, `routing`, `evaluation` |
 | `street_graph_demo.graphml` | `street_graph` | `routing` (via the app) |
-| `crime_snapped.parquet` | `street_graph` | the app (to show past incidents on the map); available to anyone needing each crime's intersection |
+| `crime_snapped.parquet` | `street_graph` | `scripts/diagnose_presets.py` (each crime's intersection) |
 | `crime_counts_monthly.parquet` | `street_graph` | `risk_model`, `street_graph` (crime numbers on streets) |
 | `call_counts_monthly.parquet` | `street_graph` (only if `calls_clean` exists) | `risk_model` |
 | `node_risk_eval.parquet` | `risk_model` | `routing` (via `evaluation`) |
 | `node_risk_demo.parquet` | `risk_model` | `routing` (via the app) |
 
-Files with a `node_id` column are stamped with the map ID: write them with `street_graph.save_node_table`, read them with `street_graph.read_node_table`. Exact column names and types are listed next to each path in `config.py`. **If you change a column, update `config.py`, this table and the main README, and tell the team.**
+Files with a `node_id` column are stamped with the map ID: write them with `street_graph.save_node_table`, read them with `street_graph.read_node_table`. Exact column names and types are listed next to each path in `config.py`.
 
 ---
 
-## 4. Conventions for everyone
+## 4. Code conventions
 
 - **Type hints on every function**, for what goes in and what comes out (e.g. `-> tuple[gpd.GeoDataFrame, CleaningReport]`).
-- **A docstring on every function**: what it does, and anything surprising.
-- **Names starting with `_`** are helpers for use inside that file only.
+- **A docstring on every module, class and function**: what it does, and anything surprising.
+- **Names starting with `_`** are helpers used only inside their own file.
 - **Locations are always in metres (EPSG:2951)** once Phase 1 has run.
-- **Use `table["intersection"]`, not `table.intersection`.** Geopandas has a built-in function with that name.
-- **Stubs say `raise NotImplementedError`.** Replace the body; keep the name, inputs and outputs unless the team agrees to change them.
-- **Add a test** in `tests/` for anything with a rule you can check by hand on a few rows.
+- **`table["intersection"]`, not `table.intersection`**: GeoPandas has a built-in method with that name.
+- **Every setting comes from `config.py`**; no file types its own paths, dates or weights.
+- **Tests** in `tests/` cover every rule that can be checked by hand on a few rows; they use small made-up maps and tables, so they need no data.

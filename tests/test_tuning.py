@@ -34,6 +34,7 @@ def grid_map() -> nx.MultiDiGraph:
 
 
 def test_sample_trips_same_seed_same_trips(grid_map: nx.MultiDiGraph) -> None:
+    """The same seed gives the same trips; a different seed gives different ones."""
     a = evaluation.sample_trips(grid_map, 20, seed=1)
     b = evaluation.sample_trips(grid_map, 20, seed=1)
     assert a == b
@@ -41,6 +42,7 @@ def test_sample_trips_same_seed_same_trips(grid_map: nx.MultiDiGraph) -> None:
 
 
 def test_sample_trips_respect_distance_and_never_repeat(grid_map: nx.MultiDiGraph) -> None:
+    """Trips respect the distance limits and never repeat a pair."""
     trips = evaluation.sample_trips(grid_map, 30, min_m=500, max_m=1000, seed=3)
     pairs = set()
     for t in trips:
@@ -51,6 +53,7 @@ def test_sample_trips_respect_distance_and_never_repeat(grid_map: nx.MultiDiGrap
 
 
 def test_practice_trips_never_overlap_phase6(grid_map: nx.MultiDiGraph) -> None:
+    """Practice trips never include a Phase 6 trip, in either direction."""
     test = {(t.source, t.target) for t in evaluation.sample_trips(grid_map, config.EVAL_N_TRIPS,
                                                                   seed=config.RANDOM_SEED)}
     practice = tuning.practice_trips(grid_map, n=100)
@@ -59,18 +62,22 @@ def test_practice_trips_never_overlap_phase6(grid_map: nx.MultiDiGraph) -> None:
 
 
 def test_weight_grid_has_every_combination() -> None:
+    """weight_grid makes every combination of the given values."""
     grid = tuning.weight_grid({"crime": (0.0, 0.1), "dark": (0.5,), "isolated": (0.25, 1.0)})
     assert len(grid) == 4
     assert Weights(crime=0.1, dark=0.5, isolated=1.0) in grid
 
 
 def _row(c, d, i, route, within, gain):
+    """One tuning-table row with the same value for every cut."""
     return {"w_crime": c, "w_dark": d, "w_isolated": i, "route": route, "within_detour": within,
             "median_extra_pct": 5.0, "dark_cut": gain, "isolated_cut": gain,
             "past_crime_cut": gain, "safety_gain": gain}
 
 
 def test_pick_weights_rule() -> None:
+    """pick_weights keeps combinations that pass the detour rule for both routes, then the best gain, then
+    smaller weights."""
     table = pd.DataFrame([
         # strongest: big gain but Route 3 detours too often -> fails
         _row(0.1, 1.0, 1.0, "counts", 0.95, 0.60), _row(0.1, 1.0, 1.0, "model", 0.80, 0.60),
@@ -89,12 +96,14 @@ def test_pick_weights_rule() -> None:
 
 
 def test_pick_weights_none_pass() -> None:
+    """pick_weights raises when no combination passes the detour rule."""
     table = pd.DataFrame([_row(0.1, 1.0, 1.0, "counts", 0.5, 0.6), _row(0.1, 1.0, 1.0, "model", 0.5, 0.6)])
     with pytest.raises(ValueError, match="detour limit"):
         tuning.pick_weights(table, min_share=0.9)
 
 
 def test_tuning_table_on_a_small_map(grid_map: nx.MultiDiGraph) -> None:
+    """tuning_table measures every combination, and stronger weights avoid the dark, risky streets."""
     # One dark, crime-heavy column of streets: the safer routes should avoid some of it.
     for u, v, data in grid_map.edges(data=True):
         hot = grid_map.nodes[u]["x"] == 500 or grid_map.nodes[v]["x"] == 500
@@ -112,12 +121,14 @@ def test_tuning_table_on_a_small_map(grid_map: nx.MultiDiGraph) -> None:
 
 
 def _preset_row(c, d, i, route, within, dark, iso, past):
+    """One preset tuning row with separate dark, isolation and past-crime cuts."""
     return {"w_crime": c, "w_dark": d, "w_isolated": i, "route": route, "within_detour": within,
             "median_extra_pct": 5.0, "dark_cut": dark, "isolated_cut": iso, "past_crime_cut": past,
             "safety_gain": (dark + iso + past) / 3}
 
 
 def test_pick_preset_fewest_incidents_uses_past_crimes_only() -> None:
+    """Fewest incidents is judged only on past crimes, for one crime source at a time."""
     table = pd.DataFrame([
         _preset_row(5.0, 0, 0, "counts", 0.70, 0.0, 0.0, 0.90),   # too many long detours
         _preset_row(2.0, 0, 0, "counts", 0.91, 0.0, 0.0, 0.80),   # best that passes -> chosen
@@ -130,6 +141,7 @@ def test_pick_preset_fewest_incidents_uses_past_crimes_only() -> None:
 
 
 def test_pick_preset_best_lit_uses_dark_and_isolation() -> None:
+    """Best lit is judged on darkness and isolation, not crime."""
     table = pd.DataFrame([
         _preset_row(0.05, 2.0, 2.0, "model", 0.92, 0.80, 0.90, 0.0),   # best light+isolation -> chosen
         _preset_row(0.1, 1.0, 1.0, "model", 0.95, 0.60, 0.70, 0.9),    # more crime avoided, ignored
@@ -139,6 +151,7 @@ def test_pick_preset_best_lit_uses_dark_and_isolation() -> None:
 
 
 def test_pick_preset_none_pass() -> None:
+    """pick_preset raises when no combination passes the detour rule."""
     table = pd.DataFrame([_preset_row(5.0, 0, 0, "counts", 0.5, 0, 0, 0.9)])
     with pytest.raises(ValueError, match="detour"):
         tuning.pick_preset(table, "fewest_incidents", "counts", min_share=0.9)

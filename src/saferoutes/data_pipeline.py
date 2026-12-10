@@ -1,7 +1,5 @@
 """Phase 1: load and clean the raw data.
 
-Owner: Data person
-
 Output files (see config.py for the exact columns):
     config.CRIME_CLEAN, config.LIGHTS_CLEAN, config.STOPS_CLEAN,
     config.CALLS_CLEAN, config.VENUES_CLEAN, config.CLEANING_REPORT
@@ -201,7 +199,7 @@ def make_study_area(
     bbox: tuple[float, float, float, float] = config.STUDY_BBOX_LATLON,
     margin_m: float = config.STUDY_MARGIN_M,
 ) -> gpd.GeoDataFrame:
-    """Build the study area: the team's box, widened by margin_m, cut to the City.
+    """Build the study area: the bbox, widened by margin_m, cut to the City.
 
     bbox is (west, south, east, north) in longitude/latitude. city_boundary is
     the official City of Ottawa shape (00_download_osm.py gets it from
@@ -605,8 +603,8 @@ def run() -> list[CleaningReport]:
     The study area (made by scripts/00_download_osm.py) is required: every
     table is cut to it, so it matches the map. Crime and street lights are
     required too. Bus stops, calls for service and
-    bars/pubs are skipped with a warning if their raw file is missing, so a
-    teammate without them can still run the rest.
+    bars/pubs are skipped with a warning if their raw file is missing, so the
+    pipeline still runs without them.
 
     Returns the cleaning reports so the script can print them.
     """
